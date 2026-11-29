@@ -460,7 +460,8 @@ newest one carrying the expected media, else the newest).
 The assessments CSV contains columns: `student_id`, `student_name`, `question_id`,
 `question_mode`, `conversation_id`, `message_id` (the reply that was assessed),
 `result` (`pass`, `fail`, `no_media`, or `error`), `confidence`
-(`high` when all self-consistency runs agreed, `borderline` when they split),
+(`high` when all self-consistency runs returned a verdict and agreed, `borderline` when they split,
+`low` when they agreed but some runs failed),
 `feedback`, `transcript` (for `explain` mode), `criteria_evaluations` (a JSON
 blob with the per-criterion `met`/`partial`/`missing` ratings the grader produced),
 `assessed_at`, `sent_assessment` (`0` until `send-follow-up-assessments` posts
@@ -596,6 +597,9 @@ refreshed for this (or reused when fetched in the last 10 minutes). If the
 quiz results can't be fetched, the assessments are still saved, with
 `quiz_status=unknown`.
 
+If the assignment has no submissions and is still unpublished, the task says
+students can't see it yet and prints its Canvas link.
+
 Re-running is safe: an attempt that has already been assessed is not graded
 again, unless that assessment ended in `result=error` or `result=no_media`
 (e.g. a failed download) and you have not yet given your verdict on it in
@@ -664,10 +668,18 @@ comparing it with `llm_result` gives an instructor–model agreement measure
 that is not anchored on the model.
 
 Progress is written to the CSV after every step, so you can quit (`[q]` at
-the verdict prompt, Ctrl-C at any other) and resume later. On a later run, a submission that already has your
+the verdict prompt, Ctrl-C or Ctrl-D at any prompt) and resume later. A stop
+during the review ends with "*** Stopped early: see the messages above ***"
+(exit code 130); at the course, quiz or assignment picker it prints
+"Cancelled." (also exit code 130). If a stop lands while a comment is being
+posted, the task says to check Canvas before re-running, since the comment may
+have arrived without being recorded. On a later run, a submission that already has your
 verdict resumes at step 3 (it offers to replay first). A submission whose
 student has resubmitted since it was assessed is held back, with a note to run
-`assess-follow-up-assignment` again.
+`assess-follow-up-assignment` again. An attempt with no assessment at all (for
+example a resubmission after its earlier attempt's feedback was returned) is
+named the same way, as "Not assessed yet". If you quit before recording
+anything, the closing line says "Nothing changed." instead of naming the file.
 
 Audio playback uses `afplay` (macOS) or `ffplay` when available; otherwise the
 recording opens in your default media player and the task waits for Enter. If
