@@ -94,6 +94,29 @@ def _run_course_task(task, course, canv_config, n_days, cloud_questions):
         cd.prepClassDigest(course, days=n_days, cloud_questions=cloud_questions)
 
 
+def _export_all_quiz_questions(canvas, course, course_choice, canv_config, tag):
+    """Run get-quiz-questions for every published quiz: skip a quiz that fails, but stop on an account error."""
+    from canvigator_llm import LLMAccountError
+    all_course_quizzes = [q for q in course_choice.get_quizzes() if getattr(q, 'published', False)]
+    print(f"\nFound {len(all_course_quizzes)} published quiz(zes).")
+    not_exported = []
+    for i, q in enumerate(all_course_quizzes, start=1):
+        print(f"\n[{i}/{len(all_course_quizzes)}] {q.title}")
+        quiz = cq.CanvigatorQuiz(canvas, course, q, canv_config, verbose=False, skip_student_data=True)
+        try:
+            quiz.getQuizQuestions(tag=tag)
+        except LLMAccountError:
+            raise  # every later quiz would fail the same way
+        except RuntimeError as e:
+            # e.g. tagging failed for every question in this quiz; the next quiz may still succeed
+            print(f"\n  WARNING: Skipped '{q.title}': {e}")
+            logger.warning(f"get-quiz-questions --all: skipped '{q.title}': {e}")
+            not_exported.append(q.title)
+    if not_exported:
+        names = ", ".join(f"'{title}'" for title in not_exported)
+        print(f"\n  WARNING: {len(not_exported)} of {len(all_course_quizzes)} quiz(zes) not exported: {names}")
+
+
 def _run_quiz_task(task, quiz, dry_run, tag, reply_window_days, send_all=False, choose_model=False, save_transcript=False):
     """Dispatch a quiz-level task to the appropriate method."""
     if task == 'get-quiz-questions':
@@ -448,12 +471,7 @@ elif task == 'generate-follow-up-questions':
     cq.generateOpenEndedQuestions(tagged_csv)
 
 elif task == 'get-quiz-questions' and all_quizzes_flag:
-    all_course_quizzes = [q for q in course_choice.get_quizzes() if getattr(q, 'published', False)]
-    print(f"\nFound {len(all_course_quizzes)} published quiz(zes).")
-    for i, q in enumerate(all_course_quizzes, start=1):
-        print(f"\n[{i}/{len(all_course_quizzes)}] {q.title}")
-        quiz = cq.CanvigatorQuiz(canvas, course, q, canv_config, verbose=False, skip_student_data=True)
-        quiz.getQuizQuestions(tag=tag)
+    _export_all_quiz_questions(canvas, course, course_choice, canv_config, tag)
 
 else:
     # All remaining tasks require quiz selection

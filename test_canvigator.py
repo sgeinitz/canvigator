@@ -6727,6 +6727,60 @@ class TestTaggingFailureReporting:
         assert df['keywords'].isna().tolist() == [False, True, False]
         assert any('1 of 3 questions' in r.message and 'Q2' in r.message for r in caplog.records)
 
+    @pytest.mark.parametrize('error, stops', [
+        ("RuntimeError('Tagging failed for all 3 questions')", False),
+        ("canvigator_llm.LLMAccountError('Ollama refused the request (HTTP 402)')", True),
+    ])
+    def test_all_flag_skips_a_failed_quiz_but_stops_on_account_error(self, error, stops, tmp_path):
+        """Run the real canvigator.py for 'get-quiz-questions --all --tag' with three quizzes, the 2nd failing.
+
+        A failed quiz is skipped and named, and the export goes on; an account error ends the run at that quiz.
+        """
+        import os
+        import sys
+        wrapper = tmp_path / 'run_cli.py'
+        wrapper.write_text(
+            "import runpy, sys\n"
+            "from types import SimpleNamespace\n"
+            "from unittest.mock import MagicMock\n"
+            "import canvasapi, canvigator_utils as cu, canvigator_course as cc, canvigator_quiz as cq, canvigator_llm\n"
+            "canvasapi.Canvas = MagicMock()\n"
+            "cu.CanvigatorConfig = MagicMock()\n"
+            "course_choice = MagicMock()\n"
+            "course_choice.get_quizzes.return_value = [SimpleNamespace(title=t, published=True) for t in ('Quiz A', 'Quiz B', 'Quiz C')]\n"
+            "cu.selectCourse = lambda canvas: course_choice\n"
+            "cc.CanvigatorCourse = MagicMock()\n"
+            "class FakeQuiz:\n"
+            "    def __init__(self, canvas, course, q, config, **kwargs):\n"
+            "        self.title = q.title\n"
+            "    def getQuizQuestions(self, tag=False):\n"
+            "        assert tag\n"
+            "        if self.title == 'Quiz B':\n"
+            f"            raise {error}\n"
+            "        print(f'exported {self.title}')\n"
+            "cq.CanvigatorQuiz = FakeQuiz\n"
+            "sys.argv = ['canvigator.py', 'get-quiz-questions', '--all', '--tag']\n"
+            "runpy.run_path('canvigator.py', run_name='__main__')\n"
+        )
+        env = {k: os.environ[k] for k in ('PATH', 'HOME', 'PYTHONHOME') if k in os.environ}
+        repo = str(Path(__file__).parent)
+        env.update(CANVAS_URL='https://canvas.invalid', CANVAS_TOKEN='fake', PYTHONPATH=repo)
+        result = subprocess.run([sys.executable, str(wrapper)], capture_output=True, text=True,
+                                cwd=repo, env=env, timeout=30)
+        out = result.stdout + result.stderr
+        assert 'exported Quiz A' in result.stdout
+        if stops:
+            assert result.returncode != 0, out
+            assert 'LLMAccountError' in result.stderr
+            assert 'Quiz C' not in result.stdout
+            assert '*** Done ***' not in result.stdout
+        else:
+            assert result.returncode == 0, out
+            assert "WARNING: Skipped 'Quiz B': Tagging failed for all 3 questions" in result.stdout
+            assert 'exported Quiz C' in result.stdout
+            assert "1 of 3 quiz(zes) not exported: 'Quiz B'" in result.stdout
+            assert '*** Done ***' in result.stdout
+
 
 class TestGenerationFailureReporting:
     """Generation (generate-follow-up-questions) must not report success or save a file when it failed."""

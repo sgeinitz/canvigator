@@ -178,7 +178,10 @@ fails.
 
 Pass `--all` to skip the interactive quiz prompt and export every quiz in the
 selected course — one CSV per quiz, using each quiz's own filename prefix.
-`--all` and `--tag` can be used independently or together.
+`--all` and `--tag` can be used independently or together. With both, a quiz
+whose questions all fail tagging is skipped with a warning and the export moves
+on to the next quiz; the run ends by naming the quizzes it skipped. A rejected
+key or an account without credit still stops the whole run.
 
 ---
 
