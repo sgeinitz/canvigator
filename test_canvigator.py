@@ -7141,7 +7141,7 @@ class TestMissingRubricAndExemplarReport:
         monkeypatch.setattr(canvigator_llm, '_make_client', lambda cloud=False: _fake_chat_client(fail_some))
         with caplog.at_level('WARNING'):
             canvigator_quiz.generateOpenEndedQuestions(path)
-        msgs = [r.message for r in caplog.records if 'missing a rubric or example answers' in r.message]
+        msgs = [r.message for r in caplog.records if 'candidates are missing' in r.message]
         assert len(msgs) == 1
         assert '2 of 6 candidates' in msgs[0]
         assert 'Q1 candidate 2' in msgs[0] and 'Q2 candidate 3' in msgs[0]
@@ -7152,16 +7152,34 @@ class TestMissingRubricAndExemplarReport:
         from canvigator_quiz import _warnMissingRubricsOrExemplars
         rubric = json.dumps({'canonical_answer': 'x', 'pass_criteria': ['y']})
         rows = [
-            {'open_ended_question': 'Explain A.', 'position': 1, 'rubric_json': rubric, 'exemplar_pass': 'p', 'exemplar_fail': ''},
-            {'open_ended_question': 'Explain B.', 'position': 1, 'rubric_json': rubric, 'exemplar_pass': '', 'exemplar_fail': 'f'},
-            {'open_ended_question': 'Explain C.', 'position': 1, 'rubric_json': rubric, 'exemplar_pass': 'p', 'exemplar_fail': 'f'},
+            {'open_ended_question': 'Explain A.', 'position': 1, 'rubric_json': rubric, 'exemplar_pass': 'p', 'exemplar_fail': '',
+             'assessment_guide': 'g'},
+            {'open_ended_question': 'Explain B.', 'position': 1, 'rubric_json': rubric, 'exemplar_pass': '', 'exemplar_fail': 'f',
+             'assessment_guide': 'g'},
+            {'open_ended_question': 'Explain C.', 'position': 1, 'rubric_json': rubric, 'exemplar_pass': 'p', 'exemplar_fail': 'f',
+             'assessment_guide': 'g'},
         ]
         with caplog.at_level('WARNING'):
             _warnMissingRubricsOrExemplars(rows)
-        msgs = [r.message for r in caplog.records if 'missing a rubric or example answers' in r.message]
+        msgs = [r.message for r in caplog.records if 'candidates are missing' in r.message]
         assert len(msgs) == 1
         assert '2 of 3 candidates' in msgs[0]
         assert 'Q1 candidate 1' in msgs[0] and 'Q1 candidate 2' in msgs[0] and 'Q1 candidate 3' not in msgs[0]
+
+    def test_missing_assessment_guide_is_named(self, caplog):
+        """A failed guide call leaves the guide empty: that candidate is named; one with every part isn't."""
+        import json
+        from canvigator_quiz import _warnMissingRubricsOrExemplars
+        rubric = json.dumps({'canonical_answer': 'x', 'pass_criteria': ['y']})
+        full = {'open_ended_question': 'Explain A.', 'position': 2, 'rubric_json': rubric,
+                'exemplar_pass': 'p', 'exemplar_fail': 'f', 'assessment_guide': 'g'}
+        rows = [full, {**full, 'open_ended_question': 'Explain B.', 'assessment_guide': ''}]
+        with caplog.at_level('WARNING'):
+            _warnMissingRubricsOrExemplars(rows)
+        msgs = [r.message for r in caplog.records if 'candidates are missing' in r.message]
+        assert len(msgs) == 1
+        assert '1 of 2 candidates' in msgs[0] and 'Q2 candidate 2' in msgs[0] and 'Q2 candidate 1' not in msgs[0]
+        assert 'guide' in msgs[0]
 
     def test_complete_output_has_no_missing_warning(self, tmp_path, monkeypatch, caplog):
         """When every candidate has a rubric and exemplars, no such warning is logged."""
