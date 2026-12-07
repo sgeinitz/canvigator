@@ -111,6 +111,15 @@ class TestPromptForIndex:
             result = prompt_for_index("Pick: ", 4)
         assert result == 0
 
+    @pytest.mark.parametrize('stop', [EOFError, KeyboardInterrupt])
+    def test_ctrl_d_or_ctrl_c_cancels_without_a_traceback(self, stop, capsys):
+        """Ctrl-D (EOFError) or Ctrl-C at a picker prints 'Cancelled.' and exits 130, not a traceback."""
+        from canvigator_utils import prompt_for_index
+        with patch('builtins.input', side_effect=stop()), pytest.raises(SystemExit) as exc:
+            prompt_for_index("Pick: ", 4)
+        assert exc.value.code == 130
+        assert 'Cancelled.' in capsys.readouterr().out
+
 
 class _StubQuiz:
     """Minimal stand-in for a canvasapi Quiz object."""
@@ -2263,7 +2272,7 @@ class TestVoteAssessments:
         assert feedback == ''
 
     def test_error_runs_are_ignored(self):
-        """Errored runs don't vote and their (empty) feedback is never chosen."""
+        """Errored runs don't vote and their (empty) feedback is never chosen; one valid run of three is 'low', not 'high'."""
         from canvigator_llm import _vote_assessments
         runs = [
             ('error', '', {}),
@@ -2272,8 +2281,14 @@ class TestVoteAssessments:
         ]
         result, confidence, feedback, _ = _vote_assessments(runs)
         assert result == 'fail'
-        assert confidence == 'high'
+        assert confidence == 'low'
         assert feedback == 'Missed the base case.'
+
+    def test_split_with_an_errored_run_is_borderline(self):
+        """A split among the valid runs stays 'borderline' (the digest's struggle signal) even when a run errored."""
+        from canvigator_llm import _vote_assessments
+        result, confidence, _, _ = _vote_assessments([('pass', 'ok', {}), ('error', '', {}), ('fail', 'no', {})])
+        assert (result, confidence) == ('pass', 'borderline')
 
     def test_all_error_runs_return_error(self):
         """When every run errored the verdict is 'error', not a default fail or pass."""
@@ -4459,6 +4474,22 @@ class TestTranscribeAudio:
         """Return a callable mimicking _chat_with_retry returning ``transcript``."""
         return lambda client, **kwargs: {'message': {'content': transcript}}
 
+    @pytest.mark.parametrize('raw, expected', [
+        ('so the answer is 42 transcribe this audio recording.', 'so the answer is 42'),
+        ('so the answer is 42. Transcribe this audio recording', 'so the answer is 42.'),
+        ('Transcribe this audio recording. Um, okay so carrying', 'Um, okay so carrying'),
+        ('Transcribe this audio recording: so the base case', 'so the base case'),
+        ('transcribe this audio recording.', ''),
+        ('I asked it to transcribe this audio recording for me and it did', 'I asked it to transcribe this audio recording for me and it did'),
+    ])
+    def test_prompt_echo_is_removed(self, raw, expected, tmp_path, monkeypatch):
+        """The model sometimes repeats its instruction at the start or end of a chunk; that echo is dropped, speech is kept."""
+        import canvigator_llm
+        audio = tmp_path / "chunk.wav"
+        audio.write_bytes(b"x" * 100)
+        monkeypatch.setattr(canvigator_llm, '_chat_with_retry', self._mock_chat(raw))
+        assert canvigator_llm._transcribe_one_pass(str(audio), MagicMock(), 'fake') == expected
+
     def test_writes_sibling_txt_when_flag_set(self, tmp_path, monkeypatch):
         """save_transcript=True writes a sibling .txt with the transcript content next to the audio."""
         import canvigator_llm
@@ -5724,6 +5755,25 @@ class TestQuizStatusByStudent:
 class TestAssessFollowUpAssignment:
     """assess-follow-up-assignment grades the latest attempts without showing or sending anything."""
 
+    @pytest.mark.parametrize('published', [False, True])
+    def test_no_submissions_on_an_unpublished_assignment_says_so(self, published, tmp_path, capsys):
+        """With no submissions, an unpublished assignment is named as the likely reason, with its link."""
+        import canvigator_followup as cf
+        quiz = _followup_quiz(tmp_path)
+        _write_assignments_manifest(tmp_path)
+        assignment = MagicMock(published=published, html_url='http://canvas/a/77')
+        assignment.name = 'Quiz 3 - Q3 Follow-Up'
+        assignment.get_submissions.return_value = []
+        quiz.canvas_course.canvas_course.get_assignment.return_value = assignment
+        with patch('canvigator_llm.assess_replies') as llm:
+            cf.assessFollowUpAssignment(quiz)
+        out = capsys.readouterr().out
+        assert not llm.called and 'No student submissions to assess.' in out
+        if published:
+            assert 'unpublished' not in out
+        else:
+            assert 'unpublished' in out and "students can't see it" in out and 'http://canvas/a/77' in out
+
     def _run(self, tmp_path, capsys, students=None, user=None, status=None, during_grading=None):
         """Assess one submitted attempt (student 1) and one never-submitted student; return (quiz, out, llm mock).
 
@@ -5909,7 +5959,10 @@ class TestReviewReturnFollowUpAssignment:
 
         def fake_input(prompt=''):
             events.append(('prompt', prompt, capsys.readouterr().out))
-            return next(answers)
+            answer = next(answers)
+            if isinstance(answer, BaseException):   # simulate Ctrl-C / Ctrl-D at this prompt
+                raise answer
+            return answer
 
         with patch('builtins.input', side_effect=fake_input), \
                 patch.object(cf, '_presentSubmission', side_effect=lambda *a: events.append(('present',))), \
@@ -6023,6 +6076,113 @@ class TestReviewReturnFollowUpAssignment:
         events, _ = self._review(quiz, [], capsys)
         assert events == [] and not sub.edit.called
         assert 'Resubmitted since the last assessment' in capsys.readouterr().out
+
+    def test_new_attempt_after_a_returned_one_is_pointed_out(self, tmp_path, capsys):
+        """Attempt 1 was returned and Canvas now shows attempt 2: the review says it still needs assessing."""
+        quiz, sub = self._setup(tmp_path, row=_assignment_assessment_row(sent_assessment=1, instructor_result='pass'),
+                                canvas_attempt=2)
+        events, _ = self._review(quiz, [], capsys)
+        out = capsys.readouterr().out
+        assert events == [] and not sub.edit.called
+        assert "Not assessed yet — run 'assess-follow-up-assignment' first for: Ann Lee (attempt 2)" in out
+        assert 'No assessed submissions are waiting for review.' in out
+
+    def test_never_assessed_submission_is_named_from_canvas(self, tmp_path, capsys):
+        """A submitter with no assessment row at all (e.g. the Test Student) is named from their Canvas user."""
+        quiz, sub = self._setup(tmp_path, row=_assignment_assessment_row(sent_assessment=1))
+        other = MagicMock(user_id=9, attempt=1, workflow_state='submitted', user={'id': 9, 'name': 'Test Student'})
+        quiz.canvas_course.canvas_course.get_assignment.return_value.get_submissions.return_value = [sub, other]
+        self._review(quiz, [], capsys)
+        assert 'first for: Test Student (attempt 1)' in capsys.readouterr().out
+
+    def test_held_back_resubmission_is_not_also_listed_as_not_assessed(self, tmp_path, capsys):
+        """An unreturned row superseded by a newer attempt is reported once, as resubmitted."""
+        quiz, _ = self._setup(tmp_path, canvas_attempt=2)
+        self._review(quiz, [], capsys)
+        out = capsys.readouterr().out
+        assert 'Resubmitted since the last assessment' in out and 'Not assessed yet' not in out
+
+    @pytest.mark.parametrize('stop', [EOFError, KeyboardInterrupt])
+    def test_stop_at_the_verdict_prompt_ends_cleanly(self, stop, tmp_path, capsys):
+        """Ctrl-D or Ctrl-C at the verdict prompt: no traceback, a stop note, the summary, and the stopped flag (exit 130)."""
+        import canvigator_quiz as cq
+        quiz, sub = self._setup(tmp_path)
+        _, row = self._review(quiz, [stop()], capsys)
+        out = capsys.readouterr().out
+        assert 'Stopped.' in out and 'progress so far is saved' not in out   # nothing was saved yet
+        assert 'Returned 0; reviewed but not returned 0; skipped 0. Nothing changed.' in out
+        assert cq.SEND_STOPPED_EARLY is True
+        assert pd.isna(row['instructor_result']) and not sub.edit.called
+
+    def test_stop_at_the_settle_prompt_keeps_the_saved_verdict(self, tmp_path, capsys):
+        """Ctrl-C at 'Final result' after a disagreeing verdict: the verdict is kept and the summary says it was saved."""
+        import canvigator_quiz as cq
+        quiz, sub = self._setup(tmp_path)
+        _, row = self._review(quiz, ['f', KeyboardInterrupt()], capsys)
+        out = capsys.readouterr().out
+        assert 'Stopped; your progress so far is saved.' in out and 'Saved: quiz3_999_followup_assessments.csv' in out
+        assert row['instructor_result'] == 'fail' and row['sent_assessment'] == 0 and not sub.edit.called
+        assert cq.SEND_STOPPED_EARLY is True
+
+    def test_stop_at_the_feedback_prompt_ends_cleanly(self, tmp_path, capsys):
+        """Ctrl-D at the accept/edit prompt: verdict saved, nothing returned, no traceback."""
+        quiz, sub = self._setup(tmp_path)
+        _, row = self._review(quiz, ['p', EOFError()], capsys)
+        assert 'Stopped; your progress so far is saved.' in capsys.readouterr().out
+        assert row['instructor_result'] == 'pass' and row['sent_assessment'] == 0 and not sub.edit.called
+
+    def test_stop_during_the_canvas_return_warns_to_check_canvas(self, tmp_path, capsys):
+        """A stop while the comment is being posted: the row stays unreturned and the instructor is told to check Canvas."""
+        import canvigator_quiz as cq
+        quiz, sub = self._setup(tmp_path)
+        sub.edit.side_effect = KeyboardInterrupt()
+        _, row = self._review(quiz, ['p', '', 'y'], capsys)
+        out = capsys.readouterr().out
+        assert 'Stopped while returning to Ann Lee' in out and 'check Canvas before re-running' in out
+        assert row['sent_assessment'] == 0 and cq.SEND_STOPPED_EARLY is True
+
+    def test_stop_right_after_canvas_accepted_the_comment_warns_to_check_canvas(self, tmp_path, capsys):
+        """A stop after the post succeeded but before the row is marked returned also gets the check-Canvas warning."""
+        import builtins
+        quiz, sub = self._setup(tmp_path)
+        real_print = builtins.print
+
+        def print_interrupted_at_returned(*args, **kwargs):
+            if 'Returned to Ann Lee.' in ' '.join(str(a) for a in args):
+                raise KeyboardInterrupt()
+            real_print(*args, **kwargs)
+
+        with patch('builtins.print', print_interrupted_at_returned):
+            _, row = self._review(quiz, ['p', '', 'y'], capsys)
+        out = capsys.readouterr().out
+        assert sub.edit.called and row['sent_assessment'] == 0
+        assert 'Stopped while returning to Ann Lee' in out and 'check Canvas before re-running' in out
+
+    def test_a_stop_ends_the_review_instead_of_moving_on(self, tmp_path, capsys):
+        """With two submissions waiting, Ctrl-C at the first verdict prompt never presents the second."""
+        quiz, sub = self._setup(tmp_path)
+        second = _assignment_assessment_row(student_id=2, student_name='Bo Diaz')
+        pd.DataFrame([_assignment_assessment_row(), second], columns=quiz.ASSESSMENTS_COLUMNS).to_csv(
+            quiz._assessmentsPath(), index=False)
+        sub2 = MagicMock(user_id=2, attempt=1, workflow_state='submitted')
+        quiz.canvas_course.canvas_course.get_assignment.return_value.get_submissions.return_value = [sub, sub2]
+        events, _ = self._review(quiz, [KeyboardInterrupt()], capsys)
+        assert events.count(('present',)) == 1
+        assert len([e for e in events if e[0] == 'prompt']) == 1
+        assert 'Bo Diaz' not in capsys.readouterr().out
+
+    def test_quitting_before_any_change_does_not_say_saved(self, tmp_path, capsys):
+        """[q] at the first verdict changes nothing, so the closing line doesn't claim a save."""
+        quiz, _ = self._setup(tmp_path)
+        events, _ = self._review(quiz, ['q'], capsys)
+        out = capsys.readouterr().out
+        assert 'Saved:' not in out and 'Nothing changed' in out
+
+    def test_a_reviewed_submission_still_reports_the_save(self, tmp_path, capsys):
+        """After a verdict is recorded, the closing line names the saved file."""
+        quiz, _ = self._setup(tmp_path)
+        self._review(quiz, ['p', '', 'y'], capsys)
+        assert 'Saved: quiz3_999_followup_assessments.csv' in capsys.readouterr().out
 
     def test_message_based_rows_are_left_alone(self, tmp_path, capsys):
         """An unsent row from the message-based chain (no assignment_id) is not offered for review."""
@@ -6939,3 +7099,23 @@ class TestMissingRubricAndExemplarReport:
         with caplog.at_level('WARNING'):
             canvigator_quiz.generateOpenEndedQuestions(path)
         assert not any('missing a rubric' in r.message for r in caplog.records)
+
+
+class TestFetchSubmissionsProgressLabel:
+    """The 'Fetching submissions' spinner never shows a count above its total (e.g. 'student 1/0')."""
+
+    @pytest.mark.parametrize('i, n_total, expected', [
+        (0, 3, 'student 1/3'),
+        (2, 3, 'student 3/3'),
+        (0, 0, 'student 1'),    # the Test Student isn't in the quiz report's student count
+        (3, 3, 'student 4'),
+    ])
+    def test_label(self, i, n_total, expected):
+        """Shows 'i/total' while the count fits, and just the count once it doesn't."""
+        from canvigator_quiz import _fetchProgressLabel
+        assert _fetchProgressLabel(i, n_total).rstrip() == f"Fetching submissions... {expected}"
+
+    def test_short_label_is_padded_over_the_previous_one(self):
+        """'student 31' after 'student 30/30' is padded, so the spinner's carriage-return overwrite leaves no stray characters."""
+        from canvigator_quiz import _fetchProgressLabel
+        assert len(_fetchProgressLabel(30, 30)) >= len(_fetchProgressLabel(29, 30))

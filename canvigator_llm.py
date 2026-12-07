@@ -1222,6 +1222,19 @@ def _probe_audio_duration_secs(audio_path):
         return 0.0
 
 
+_TRANSCRIBE_USER_PROMPT = "Transcribe this audio recording."
+# The audio model sometimes repeats that instruction at the start or end of its output.
+_PROMPT_ECHO_RE = re.compile(
+    r'^\s*transcribe this audio recording[.!?:]?\s*|\s*\btranscribe this audio recording[.!?:]?\s*$',
+    re.IGNORECASE,
+)
+
+
+def _strip_prompt_echo(text):
+    """Drop the transcription instruction when the model echoes it at the start or end of a transcript."""
+    return _PROMPT_ECHO_RE.sub('', text).strip()
+
+
 def _transcribe_one_pass(audio_path, client, model):
     """Single-pass transcription of an audio file. Returns text or empty string on error.
 
@@ -1229,7 +1242,8 @@ def _transcribe_one_pass(audio_path, client, model):
     into when the speaker stutters at the start of a clip (without it, the
     first chunk of a 79s WAV generated 640KB of looped output over 40 minutes).
     ``num_predict`` caps any residual loop at ~5 minutes of speech worth of
-    tokens — a hard safety net.
+    tokens — a hard safety net. An echo of the instruction at the start or end
+    of the output is removed (``_strip_prompt_echo``).
     """
     try:
         resp = _chat_with_retry(
@@ -1237,11 +1251,11 @@ def _transcribe_one_pass(audio_path, client, model):
             model=model,
             messages=[
                 {"role": "system", "content": _TRANSCRIBE_SYSTEM_PROMPT},
-                {"role": "user", "content": "Transcribe this audio recording.", "images": [str(audio_path)]},
+                {"role": "user", "content": _TRANSCRIBE_USER_PROMPT, "images": [str(audio_path)]},
             ],
             options={"temperature": 0.1, "repeat_penalty": 1.3, "num_predict": 512},
         )
-        return resp["message"]["content"].strip()
+        return _strip_prompt_echo(resp["message"]["content"].strip())
     except Exception as e:
         logger.warning(f"Audio transcription failed for {audio_path}: {e}")
         return ""
@@ -1261,7 +1275,7 @@ def transcribe_audio(audio_path, client, model, save_transcript=False):
     transcript to a sibling ``.txt`` file next to ``audio_path`` (e.g.
     ``foo.wav`` → ``foo.txt``) as a debug aid. An empty transcript still
     produces a zero-byte ``.txt`` — file present means transcription was
-    attempted; size 0 means the model returned nothing. Write failures are
+    attempted; size 0 means the model returned nothing (or only echoed the instruction). Write failures are
     logged and never block the return.
     """
     audio_path = Path(audio_path)
@@ -1371,20 +1385,26 @@ _SELF_CONSISTENCY_N = 3
 def _vote_assessments(runs):
     """Majority-vote a list of (result, feedback, evals) tuples.
 
-    Returns (result, confidence, feedback, evals) where confidence is "high"
-    when all runs agree and "borderline" otherwise. The feedback and evals are
+    Returns (result, confidence, feedback, evals) where confidence is
+    "borderline" when the valid runs split, "low" when they agree but some runs
+    errored (fewer runs back the verdict), and "high" when every run returned a
+    verdict and they all agree. The feedback and evals are
     drawn from the first run that matches the majority verdict so the per-criterion
     audit trail aligns with the reported result. Runs whose result is ``'error'``
     are ignored; when no valid run remains the result is ``'error'`` with empty
     confidence and feedback, so the row is never sent to a student.
     """
+    n_runs = len(runs)
     runs = [run for run in runs if run[0] != 'error']
     if not runs:
         return 'error', '', '', {}
     n_pass = sum(1 for r, _, _ in runs if r == 'pass')
     n_fail = len(runs) - n_pass
     majority = 'pass' if n_pass >= n_fail else 'fail'
-    confidence = 'high' if (n_pass == 0 or n_fail == 0) else 'borderline'
+    if n_pass and n_fail:
+        confidence = 'borderline'
+    else:
+        confidence = 'high' if len(runs) == n_runs else 'low'
     for r, fb, ev in runs:
         if r == majority:
             return majority, confidence, fb, ev

@@ -188,6 +188,18 @@ def _writeManifestCsv(manifest_df, csv_name, dry_run):
     manifest_df.to_csv(csv_name, index=False)
 
 
+def _fetchProgressLabel(i, n_total):
+    """Label for the submission-fetch spinner: 'student i/total', or just 'student i' once i passes the total.
+
+    The total is the quiz report's student count, which leaves out the Test Student.
+    """
+    n = i + 1
+    if n <= n_total:
+        return f"Fetching submissions... student {n}/{n_total}"
+    # Pad to the last 'n/total' label so the spinner's carriage-return overwrite leaves no stray characters.
+    return f"Fetching submissions... student {n}".ljust(len(f"Fetching submissions... student {n_total}/{n_total}"))
+
+
 def _normId(value):
     """Normalize an id read back from CSV (int, float, or str) to a digit string; '' when missing."""
     if value is None or (isinstance(value, float) and math.isnan(value)):
@@ -3092,7 +3104,7 @@ class CanvigatorQuiz:
         question_types = {int(q.id): q.question_type for q in self.quiz_questions}
         subs = self.canvas_quiz.get_submissions(include=['submission_history'])
         for i, sub in enumerate(subs):
-            self._spin(i, f"Fetching submissions... student {i + 1}/{n_total}")
+            self._spin(i, _fetchProgressLabel(i, n_total))
             if self.verbose:
                 print(f"\nProcessing submission for student id {sub.user_id}")
             student_subs = self.canvas_course.canvas_course.get_multiple_submissions(

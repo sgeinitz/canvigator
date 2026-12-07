@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pandas as pd
 
+import canvigator_quiz as cq
 from canvigator_utils import prompt_for_index
 from canvigator_assignment import CanvigatorAssignment, _promptDueAt, _promptInt, _promptYesNo
 from canvigator_quiz import _composeFollowUpFeedbackMessage, _normId
@@ -358,6 +359,9 @@ def assessFollowUpAssignment(quiz, chosen_model=None, save_transcript=False):
     print(f"  Submissions: {len(submissions)}")
     if not submissions:
         print("No student submissions to assess.")
+        if getattr(assignment, 'published', True) is False:
+            print(f"  The assignment is unpublished, so students can't see it or submit yet. "
+                  f"Publish it on Canvas: {getattr(assignment, 'html_url', '')}")
         return
 
     names = {s['id']: s.get('name', '') for s in quiz.canvas_course.students}
@@ -562,8 +566,13 @@ def _chooseFeedback(row, final_result):
             return _editText(draft)
 
 
-def _returnToStudent(submission, student_name, body, grade, points_possible, dry_run):
-    """Show the exact comment and grade, confirm, and post them. Returns True on a real post."""
+def _returnToStudent(submission, student_name, body, grade, points_possible, dry_run, record=None):
+    """Show the exact comment and grade, confirm, and post them. Returns True on a real post.
+
+    ``record`` (called right after a successful post) marks the row returned; a
+    stop from the post until it finishes warns that the comment may be on Canvas
+    without being recorded.
+    """
     print("\n  Comment to return:")
     for line in body.splitlines():
         print(f"     {line}")
@@ -579,12 +588,20 @@ def _returnToStudent(submission, student_name, body, grade, points_possible, dry
     if grade is not None:
         kwargs['submission'] = {'posted_grade': grade}
     try:
-        submission.edit(**kwargs)
-    except Exception as e:
-        logger.warning(f"Returning feedback failed for {student_name}: {e}")
-        print(f"  ERROR: {e}")
-        return False
-    print(f"  Returned to {student_name}.")
+        try:
+            submission.edit(**kwargs)
+        except Exception as e:
+            logger.warning(f"Returning feedback failed for {student_name}: {e}")
+            print(f"  ERROR: {e}")
+            return False
+        print(f"  Returned to {student_name}.")
+        if record:
+            record()
+    except KeyboardInterrupt:
+        # The comment and grade may have reached Canvas without the row being marked returned.
+        print(f"\n  Stopped while returning to {student_name}: the comment and grade may have reached Canvas "
+              "without being recorded — check Canvas before re-running.")
+        raise
     return True
 
 
@@ -625,11 +642,14 @@ def _reviewOne(df, idx, submission, question_mode, points_possible, data_root, s
 
     body = _composeFollowUpFeedbackMessage(student_name, feedback, final_result)
     grade = points_possible if final_result in ('pass', 'fail') else None
-    if not _returnToStudent(submission, student_name, body, grade, points_possible, dry_run):
+
+    def mark_returned():
+        df.at[idx, 'sent_assessment'] = 1
+        df.at[idx, 'sent_at'] = _now()
+        save()
+
+    if not _returnToStudent(submission, student_name, body, grade, points_possible, dry_run, record=mark_returned):
         return 'reviewed'
-    df.at[idx, 'sent_assessment'] = 1
-    df.at[idx, 'sent_at'] = _now()
-    save()
     return 'returned'
 
 
@@ -638,19 +658,40 @@ def _pendingReviewRows(df, assignment_id, submissions):
 
     A row whose student has since submitted a newer attempt is left out (and
     named), since feedback on a superseded attempt should not be returned.
+    A Canvas attempt with no assessment row at all (e.g. a resubmission after
+    feedback was returned) is named too, so it isn't silently missed.
     """
     pending = []
     stale = []
+    stale_ids = set()
+    assessed = set()
+    names = {}
     for idx, row in df.iterrows():
-        if _normId(row.get('assignment_id')) != str(assignment_id) or int(row['sent_assessment']) == 1:
+        if _normId(row.get('assignment_id')) != str(assignment_id):
             continue
-        sub = submissions.get(int(row['student_id']))
+        sid = int(row['student_id'])
+        assessed.add((sid, _normId(row.get('attempt'))))
+        names[sid] = _cell(row, 'student_name') or names.get(sid, '')
+        if int(row['sent_assessment']) == 1:
+            continue
+        sub = submissions.get(sid)
         if sub is None or _normId(getattr(sub, 'attempt', None)) != _normId(row.get('attempt')):
             stale.append(_cell(row, 'student_name') or '?')
+            stale_ids.add(sid)
             continue
         pending.append((idx, sub))
     if stale:
         print(f"  Resubmitted since the last assessment — run 'assess-follow-up-assignment' again for: {', '.join(stale)}")
+    not_assessed = []
+    for sid, sub in submissions.items():
+        attempt = _normId(getattr(sub, 'attempt', None))
+        if (sid, attempt) in assessed or sid in stale_ids:
+            continue
+        user = getattr(sub, 'user', None)
+        name = names.get(sid) or (user.get('name') if isinstance(user, dict) else '') or f"id={sid}"
+        not_assessed.append(f"{name} (attempt {attempt})")
+    if not_assessed:
+        print(f"  Not assessed yet — run 'assess-follow-up-assignment' first for: {', '.join(not_assessed)}")
     return pending
 
 
@@ -690,23 +731,30 @@ def reviewReturnFollowUpAssignment(quiz, dry_run=False):
         print("No assessed submissions are waiting for review.")
         return
 
+    saved = []
+
     def save():
         df.to_csv(path, index=False, columns=quiz.ASSESSMENTS_COLUMNS)
+        saved.append(True)
 
     print(f"{'[DRY-RUN] ' if dry_run else ''}Submissions to review: {len(pending)}")
     print("For each one you will hear/see the submission and give your own verdict "
           "before the local model's assessment is shown.")
     counts = {'returned': 0, 'reviewed': 0, 'skipped': 0}
     data_root = quiz.config.data_path.parent
-    for i, (idx, sub) in enumerate(pending, start=1):
-        row = df.loc[idx]
-        print(f"\n--- Submission {i}/{len(pending)}: {_cell(row, 'student_name') or '?'} "
-              f"(attempt {_normId(row.get('attempt'))}, submitted {_cell(row, 'submitted_at')}) ---")
-        outcome = _reviewOne(df, idx, sub, mrow['question_mode'], points_possible, data_root, save, dry_run)
-        if outcome == 'quit':
-            break
-        counts[outcome] += 1
+    try:
+        for i, (idx, sub) in enumerate(pending, start=1):
+            row = df.loc[idx]
+            print(f"\n--- Submission {i}/{len(pending)}: {_cell(row, 'student_name') or '?'} "
+                  f"(attempt {_normId(row.get('attempt'))}, submitted {_cell(row, 'submitted_at')}) ---")
+            outcome = _reviewOne(df, idx, sub, mrow['question_mode'], points_possible, data_root, save, dry_run)
+            if outcome == 'quit':
+                break
+            counts[outcome] += 1
+    except (KeyboardInterrupt, EOFError):   # Ctrl-C or Ctrl-D at any review prompt
+        cq.SEND_STOPPED_EARLY = True        # the CLI then ends with the "Stopped early" banner (exit 130)
+        print("\n\n  Stopped; your progress so far is saved." if saved else "\n\n  Stopped.")
 
     print(f"\nReturned {counts['returned']}; reviewed but not returned {counts['reviewed']}; "
-          f"skipped {counts['skipped']}. Saved: {path.name}")
+          f"skipped {counts['skipped']}. " + (f"Saved: {path.name}" if saved else "Nothing changed."))
     logger.info(f"review-return-follow-up-assignment: {counts} (dry_run={dry_run}) for assignment {assignment_id}")
