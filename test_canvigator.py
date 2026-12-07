@@ -11,9 +11,10 @@ from unittest.mock import MagicMock, patch
 
 @pytest.fixture(autouse=True)
 def _clear_send_stopped_flag(monkeypatch):
-    """Start every test with SEND_STOPPED_EARLY clear, so a stop in one test can't leak into the next."""
+    """Start every test with SEND_STOPPED_EARLY and TASK_CANCELLED clear, so one test can't leak into the next."""
     import canvigator_quiz as cq
     monkeypatch.setattr(cq, 'SEND_STOPPED_EARLY', False)
+    monkeypatch.setattr(cq, 'TASK_CANCELLED', False, raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -6152,11 +6153,27 @@ class TestLeftoverCliArguments:
         assert 'Unrecognized argument' not in out
         assert 'CANVAS_URL' in out
 
-    def test_repeated_value_flag_is_still_rejected(self):
-        """Two --crn values could conflict, so the second one is still reported."""
-        rc, out = _run_cli_no_canvas('award-bonus', '--crn', '11111', '--crn', '22222')
-        assert rc != 0
-        assert 'Unrecognized argument' in out and '22222' in out
+    @pytest.mark.parametrize('flag, values', [
+        ('--crn', ('--crn', '11111', '--crn', '22222')),
+        ('--crn', ('-c', '11111', '--crn', '22222')),
+        ('--consent', ('--consent', 'a.csv', '--consent', 'b.csv')),
+        ('--months', ('--months', '3', '-m', '4')),
+        ('--reply-window-days', ('-w', '5', '--reply-window-days', '6')),
+        ('--days', ('--days', '7', '-n', '8')),
+    ])
+    def test_repeated_value_flag_is_named(self, flag, values):
+        """Two values could conflict, so the run stops and says which flag was repeated (not 'Unrecognized')."""
+        rc, out = _run_cli_no_canvas('award-bonus', *values)
+        assert rc == 1
+        assert f'{flag} was given more than once' in out
+        assert 'Unrecognized argument' not in out
+        assert 'CANVAS_URL' not in out
+
+    def test_help_still_wins_over_a_repeated_value_flag(self):
+        """`<task> --help` shows help even with a repeated value flag."""
+        rc, out = _run_cli_no_canvas('award-bonus', '--crn', '11111', '--crn', '22222', '--help')
+        assert rc == 0
+        assert 'given more than once' not in out
 
     def test_valid_flags_still_reach_the_canvas_check(self):
         """A correct `--dry-run` in either position is accepted (it then needs Canvas credentials)."""
@@ -6318,9 +6335,14 @@ class TestSendTasksKeepRecordsAfterStop:
         assert self._sent_to(quiz.canvas) == [11]
 
         quiz.canvas.create_conversation.reset_mock()
+        # Each send now gets its own conversation id, so the record can be checked student by student.
+        quiz.canvas.create_conversation.side_effect = lambda ids, *a, **k: [SimpleNamespace(id=500 + int(ids[0]))]
         with patch('builtins.input', return_value='y'):
             quiz.sendFollowUpQuestions()
         assert self._sent_to(quiz.canvas) == [12, 13]
+        record = pd.read_csv(files[0])   # same day: the re-run appends to the first run's record
+        assert record['student_id'].tolist() == [11, 12, 13]
+        assert record['conversation_id'].tolist() == [501, 512, 513]
 
 
 class TestManifestLookupWithSpecialTitles:
@@ -6382,6 +6404,7 @@ class TestAwardBonusConfirmation:
         out = capsys.readouterr().out
         assert '1 student' in out and 'replaces' in out
         assert 'Cancelled' in out
+        assert list(tmp_path.glob('*_scores_w_bonus*.csv')) == []   # a cancelled run writes no scores CSV
 
     def test_summary_counts_only_students_getting_a_bonus(self, tmp_path, capsys):
         """Three students, two with a bonus (1.0 and 0.5) -> '2 student(s), 1.5 points', not 3 students."""
@@ -6390,10 +6413,126 @@ class TestAwardBonusConfirmation:
         quiz.quiz_df = pd.DataFrame({'name': ['Ann Lee', 'Bo Diaz', 'Cy Park'], 'id': [11, 12, 13],
                                      'n_correct': [3, 2, 4], 'n_incorrect': [1, 2, 0], 'score': [3.0, 2.0, 4.0]})
         quiz._loadAllSubmissions = lambda: pd.DataFrame({'id': [11, 12, 13], 'score': [3.0, 2.0, 4.0], 'attempt': [1, 1, 1]})
+        quiz.canvas_quiz.get_submissions = lambda: [
+            MagicMock(user_id=i, score=sc, attempt=1, started_at='s', finished_at='f', time_spent=60)
+            for i, sc in ((11, 3.0), (12, 2.0), (13, 4.0))]
         with patch('builtins.input', return_value=''):
             quiz.awardBonusPoints(dry_run=False)
         out = capsys.readouterr().out
         assert '2 student(s), 1.5 points in total' in out
+
+    def test_summary_counts_only_bonus_students_with_a_canvas_submission(self, tmp_path, capsys):
+        """Bonus for 11 (1.0) and 12 (0.5), but Canvas has no submission for 12 -> '1 student(s), 1 point', 12 named."""
+        quiz, sub = self._quiz(tmp_path)
+        quiz.df_paired_students = pd.DataFrame({'id': [11, 12], 'bonus': [1.0, 0.5]})
+        quiz.quiz_df = pd.DataFrame({'name': ['Ann Lee', 'Bo Diaz'], 'id': [11, 12],
+                                     'n_correct': [3, 2], 'n_incorrect': [1, 2], 'score': [3.0, 2.0]})
+        quiz._loadAllSubmissions = lambda: pd.DataFrame({'id': [11, 12], 'score': [3.0, 2.0], 'attempt': [1, 1]})
+        with patch('builtins.input', return_value='y'):
+            quiz.awardBonusPoints(dry_run=False)
+        out = capsys.readouterr().out
+        assert '1 student(s), 1 point in total' in out
+        assert 'Bo Diaz' in out and 'no Canvas submission' in out
+        sub.update_score_and_comments.assert_called_once()
+        assert 'Awarded bonus points to 1 student(s) on Canvas.' in out   # Bo isn't counted as awarded
+
+    def test_no_prompt_when_no_bonus_student_has_a_submission(self, tmp_path, capsys):
+        """The only bonus student has no Canvas submission -> named, nothing asked, nothing awarded."""
+        quiz, sub = self._quiz(tmp_path)
+        quiz.df_paired_students = pd.DataFrame({'id': [12], 'bonus': [0.5]})
+        quiz.quiz_df = pd.DataFrame({'name': ['Ann Lee', 'Bo Diaz'], 'id': [11, 12],
+                                     'n_correct': [3, 2], 'n_incorrect': [1, 2], 'score': [3.0, 2.0]})
+        quiz._loadAllSubmissions = lambda: pd.DataFrame({'id': [11, 12], 'score': [3.0, 2.0], 'attempt': [1, 1]})
+        with patch('builtins.input', side_effect=AssertionError('should not prompt')):
+            quiz.awardBonusPoints(dry_run=False)
+        out = capsys.readouterr().out
+        assert 'Bo Diaz' in out and 'Awarded bonus points to 0 student(s)' in out
+        sub.update_score_and_comments.assert_not_called()
+
+    def test_submission_from_a_student_not_in_the_report_is_skipped(self, tmp_path):
+        """A Canvas submission whose user isn't in the quiz report (e.g. the Test Student) doesn't crash the run."""
+        quiz, sub = self._quiz(tmp_path)
+        stranger = MagicMock(user_id=99, score=1.0, attempt=1, started_at='s', finished_at='f', time_spent=60)
+        quiz.canvas_quiz.get_submissions = lambda: [stranger, sub]
+        with patch('builtins.input', return_value='y'):
+            quiz.awardBonusPoints(dry_run=False)
+        sub.update_score_and_comments.assert_called_once_with(quiz_submissions=[{'attempt': 1, 'fudge_points': 1.0}])
+        stranger.update_score_and_comments.assert_not_called()
+        assert len(list(tmp_path.glob('*_scores_w_bonus_*.csv'))) == 1
+
+    @pytest.mark.parametrize('stop', [EOFError, KeyboardInterrupt])
+    def test_closed_input_or_ctrl_c_at_the_prompt_cancels(self, tmp_path, stop, capsys):
+        """Ctrl-D (closed input) or Ctrl-C at the [y/N] prompt -> 'Cancelled', nothing on Canvas, no scores CSV."""
+        quiz, sub = self._quiz(tmp_path)
+        with patch('builtins.input', side_effect=stop()):
+            quiz.awardBonusPoints(dry_run=False)
+        sub.update_score_and_comments.assert_not_called()
+        assert 'Cancelled' in capsys.readouterr().out
+        assert list(tmp_path.glob('*_scores_w_bonus*.csv')) == []
+
+    def test_typed_no_marks_the_task_cancelled_and_ctrl_c_marks_it_stopped(self, tmp_path):
+        """Enter at the prompt -> TASK_CANCELLED (the CLI prints 'Cancelled', not 'Done'); Ctrl-C -> stopped (exit 130)."""
+        import canvigator_quiz as cq
+        quiz, sub = self._quiz(tmp_path)
+        with patch('builtins.input', return_value=''):
+            quiz.awardBonusPoints(dry_run=False)
+        assert cq.TASK_CANCELLED is True and cq.SEND_STOPPED_EARLY is False
+        cq.TASK_CANCELLED = False
+        with patch('builtins.input', side_effect=KeyboardInterrupt()):
+            quiz.awardBonusPoints(dry_run=False)
+        assert cq.SEND_STOPPED_EARLY is True
+
+    def test_y_does_not_mark_the_task_cancelled(self, tmp_path):
+        """A confirmed award is a normal finish."""
+        import canvigator_quiz as cq
+        quiz, sub = self._quiz(tmp_path)
+        with patch('builtins.input', return_value='y'):
+            quiz.awardBonusPoints(dry_run=False)
+        assert cq.TASK_CANCELLED is False and cq.SEND_STOPPED_EARLY is False
+
+    def test_live_run_ends_with_a_summary_and_the_scores_file(self, tmp_path, capsys):
+        """After 'y': how many students got a bonus, and where the scores CSV went (the dry run already says so)."""
+        quiz, sub = self._quiz(tmp_path)
+        with patch('builtins.input', return_value='y'):
+            quiz.awardBonusPoints(dry_run=False)
+        out = capsys.readouterr().out
+        assert 'Awarded bonus points to 1 student(s) on Canvas.' in out
+        assert f'Scores saved: {tmp_path}/quiz3_999_scores_w_bonus_' in out   # the full path, as the dry run prints
+
+    def test_scores_csv_shows_which_bonuses_were_given(self, tmp_path):
+        """Bo earned 0.5 but has no Canvas submission: his score_w_bonus is his score (not 0.0) and bonus_awarded is 0."""
+        quiz, sub = self._quiz(tmp_path)
+        quiz.df_paired_students = pd.DataFrame({'id': [11, 12], 'bonus': [1.0, 0.5]})
+        quiz.quiz_df = pd.DataFrame({'name': ['Ann Lee', 'Bo Diaz'], 'id': [11, 12],
+                                     'n_correct': [3, 2], 'n_incorrect': [1, 2], 'score': [3.0, 2.0]})
+        quiz._loadAllSubmissions = lambda: pd.DataFrame({'id': [11, 12], 'score': [3.0, 2.0], 'attempt': [1, 1]})
+        with patch('builtins.input', return_value='y'):
+            quiz.awardBonusPoints(dry_run=False)
+        df = pd.read_csv(next(tmp_path.glob('*_scores_w_bonus_*.csv'))).set_index('id')
+        assert df.loc[11, 'score_w_bonus'] == 4.0 and df.loc[11, 'bonus_awarded'] == 1.0
+        assert df.loc[12, 'score_w_bonus'] == 2.0 and df.loc[12, 'bonus_awarded'] == 0.0
+
+    @pytest.mark.parametrize('dry_run', [False, True])
+    @pytest.mark.filterwarnings('error:Setting an item of incompatible dtype:FutureWarning')   # pandas 2.x only warns; fail on it too
+    def test_whole_number_scores_with_a_fractional_bonus(self, tmp_path, dry_run):
+        """Report scores read as integers (8) plus a 1.5 bonus -> score_w_bonus 9.5, no dtype error partway through."""
+        quiz, sub = self._quiz(tmp_path)
+        quiz.df_paired_students = pd.DataFrame({'id': [11], 'bonus': [1.5]})
+        quiz.quiz_df = pd.DataFrame({'name': ['Ann Lee'], 'id': [11], 'n_correct': [8], 'n_incorrect': [2], 'score': [8]})
+        sub.score = 8
+        with patch('builtins.input', return_value='y'):
+            quiz.awardBonusPoints(dry_run=dry_run)
+        df = pd.read_csv(next(tmp_path.glob('*_scores_w_bonus*.csv')))
+        assert df.loc[0, 'score_w_bonus'] == 9.5
+        assert df.loc[0, 'bonus_awarded'] == 1.5   # in a dry run, what would be awarded
+
+    def test_ctrl_c_at_the_prompt_is_a_stop_not_a_cancel(self, tmp_path):
+        """Ctrl-C sets only the stopped flag (exit 130), not TASK_CANCELLED."""
+        import canvigator_quiz as cq
+        quiz, sub = self._quiz(tmp_path)
+        with patch('builtins.input', side_effect=KeyboardInterrupt()):
+            quiz.awardBonusPoints(dry_run=False)
+        assert cq.SEND_STOPPED_EARLY is True and cq.TASK_CANCELLED is False
 
     def test_y_awards(self, tmp_path):
         """'y' -> the bonus is set on the attempt."""
@@ -6534,7 +6673,7 @@ class TestSafetyFixFollowUps:
             cq._interactiveSend(MagicMock(), [(11, 'Ann Lee', 'm1', 'missed')], 'subj', 'hdr')
         assert cq.SEND_STOPPED_EARLY is False
 
-    @pytest.mark.parametrize('stopped, rc_expected, text', [(True, 130, 'Stopped early'), (False, 0, '*** Done ***')])
+    @pytest.mark.parametrize('stopped, rc_expected, text', [(True, 130, 'Exited early'), (False, 0, '*** Done ***')])
     def test_cli_exit_code_reflects_a_stopped_send(self, stopped, rc_expected, text, tmp_path):
         """Run the real canvigator.py to the end (Canvas and the task faked): a stopped send exits 130, else 0."""
         import os
@@ -6549,7 +6688,8 @@ class TestSafetyFixFollowUps:
             "cu.selectCourse = lambda canvas: MagicMock()\n"
             "cc.CanvigatorCourse = MagicMock()\n"
             "cu.selectCSVFromList = lambda *a, **k: 'tagged.csv'\n"
-            f"cq.generateOpenEndedQuestions = lambda path: setattr(cq, 'SEND_STOPPED_EARLY', {stopped})\n"
+            f"cq.generateOpenEndedQuestions = lambda path: ({stopped} and print('Stopped early: 1 sent'), "
+            f"setattr(cq, 'SEND_STOPPED_EARLY', {stopped}))\n"
             "sys.argv = ['canvigator.py', 'generate-follow-up-questions']\n"
             "runpy.run_path('canvigator.py', run_name='__main__')\n"
         )
@@ -6561,6 +6701,34 @@ class TestSafetyFixFollowUps:
         assert result.returncode == rc_expected, result.stdout + result.stderr
         assert text in result.stdout
         assert ('*** Done ***' in result.stdout) == (not stopped)
+        assert result.stdout.count('Stopped early') == (1 if stopped else 0)   # the task's line only, not the banner too
+
+    def test_cli_cancelled_task_says_cancelled_not_done(self, tmp_path):
+        """Run the real canvigator.py with a task that cancels (as award-bonus does on Enter): 'Cancelled', no 'Done', exit 0."""
+        import os
+        import sys
+        wrapper = tmp_path / 'run_cli_cancel.py'
+        wrapper.write_text(
+            "import runpy, sys\n"
+            "from unittest.mock import MagicMock\n"
+            "import canvasapi, canvigator_utils as cu, canvigator_course as cc, canvigator_quiz as cq\n"
+            "canvasapi.Canvas = MagicMock()\n"
+            "cu.CanvigatorConfig = MagicMock()\n"
+            "cu.selectCourse = lambda canvas: MagicMock()\n"
+            "cc.CanvigatorCourse = MagicMock()\n"
+            "cu.selectCSVFromList = lambda *a, **k: 'tagged.csv'\n"
+            "cq.generateOpenEndedQuestions = lambda path: setattr(cq, 'TASK_CANCELLED', True)\n"
+            "sys.argv = ['canvigator.py', 'generate-follow-up-questions']\n"
+            "runpy.run_path('canvigator.py', run_name='__main__')\n"
+        )
+        env = {k: os.environ[k] for k in ('PATH', 'HOME', 'PYTHONHOME') if k in os.environ}
+        repo = str(Path(__file__).parent)
+        env.update(CANVAS_URL='https://canvas.invalid', CANVAS_TOKEN='fake', PYTHONPATH=repo)
+        result = subprocess.run([sys.executable, str(wrapper)], capture_output=True, text=True,
+                                cwd=repo, env=env, timeout=30)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert '*** Cancelled' in result.stdout
+        assert '*** Done ***' not in result.stdout
 
     def test_constructor_uses_the_safe_prefix(self, tmp_path):
         """CanvigatorQuiz.__init__ builds the file prefix with _quizNameFromTitle."""
@@ -6598,6 +6766,193 @@ class TestSafetyFixFollowUps:
         from canvigator_help import TASK_HELP
         text = TASK_HELP[task]['description']
         assert 'asks' in text and 'replaces' in text
+        assert 'keeps only the later one' not in text   # not true when the two runs pick different attempts
+
+
+class TestStoppedSendOutput:
+    """After a stop: sent / skipped / not reached are counted apart, and the record is confirmed once saved."""
+
+    MESSAGES = [(11, 'Ann Lee', 'm1', 'missed'), (12, 'Bo Diaz', 'm2', 'missed'), (13, 'Cy Park', 'm3', 'missed')]
+
+    @pytest.mark.parametrize('answers, expected', [
+        (['', KeyboardInterrupt()], '0 sent, 1 skipped, 2 not sent.'),
+        (['y', EOFError()], '1 sent, 0 skipped, 2 not sent.'),
+        (['y', '', 'y'], None),
+    ])
+    def test_messages_never_shown_are_not_counted_as_skipped(self, answers, expected, capsys):
+        """Stopping at student 2 of 3 leaves 2 not sent; a full run prints the usual sent/skipped line."""
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.return_value = [SimpleNamespace(id=501)]
+        with patch('builtins.input', side_effect=answers):
+            cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')
+        out = capsys.readouterr().out
+        if expected:
+            assert expected in out
+            assert 'message(s) sent,' not in out   # no second summary that counts the unreached as skipped
+            assert ('Saving the record' in out) == expected.startswith('1 sent')   # nothing to save when 0 were sent
+        else:
+            assert '2 message(s) sent, 1 skipped.' in out
+            assert 'not sent' not in out
+
+    def test_stop_summary_is_not_repeated_as_a_console_warning(self, caplog):
+        """The stop line is printed once; its log copy is INFO (log file only), not a WARNING echoed to the console."""
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.return_value = [SimpleNamespace(id=501)]
+        with caplog.at_level('INFO'), patch('builtins.input', side_effect=['y', KeyboardInterrupt()]):
+            cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')
+        interrupted = [r for r in caplog.records if 'Interactive send interrupted' in r.message]
+        assert len(interrupted) == 1 and interrupted[0].levelname == 'INFO'
+
+    def test_stop_during_the_canvas_call_counts_that_student_as_maybe_sent(self, capsys):
+        """--send-all, Ctrl-C inside the 2nd send: that one may have reached Canvas, so it isn't counted as not sent."""
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.side_effect = [[SimpleNamespace(id=501)], KeyboardInterrupt()]
+        cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr', send_all=True)
+        out = capsys.readouterr().out
+        assert '1 sent, 0 skipped, 1 may have been sent (check Canvas), 1 not sent.' in out
+        assert 'Stopped while sending to Bo Diaz' in out
+
+    def test_record_is_confirmed_only_after_it_is_saved(self, tmp_path):
+        """send-quiz-reminder stopped after one send: 'Saving the record' first; 'Manifest saved' only once the file exists."""
+        import builtins
+        quiz = TestSendTasksKeepRecordsAfterStop()._quiz(tmp_path)
+        quiz._loadQuestionInfo = lambda: {}
+        quiz._buildQuizScores = lambda: {}
+        quiz._classifyStudentForQuiz = lambda *a, **k: ('no attempt', None)
+        printed = []   # (text, whether the real-send record existed when it was printed)
+        real_print = builtins.print
+
+        def recording_print(*args, **kwargs):
+            text = ' '.join(str(a) for a in args)
+            printed.append((text, any(f for f in tmp_path.glob('quiz3_999_reminder_sent_*.csv') if 'dryrun' not in f.name)))
+            real_print(*args, **kwargs)
+
+        with patch('builtins.input', side_effect=['y', KeyboardInterrupt()]), patch('builtins.print', recording_print):
+            quiz.sendQuizReminders()
+        texts = [t for t, _ in printed]
+        assert not any('will be recorded' in t for t in texts)
+        saving = next(i for i, t in enumerate(texts) if 'Saving the record' in t)
+        saved = next(i for i, t in enumerate(texts) if 'Manifest saved: quiz3_999_reminder_sent_' in t)
+        assert saving < saved
+        assert printed[saving][1] is False and printed[saved][1] is True
+
+    def test_stop_right_after_a_successful_send_counts_and_keeps_it(self):
+        """Ctrl-C just after Canvas accepted student 1's message (during 'Sent!'): recorded and counted as sent."""
+        import builtins
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.return_value = [SimpleNamespace(id=501)]
+        real_print = builtins.print
+        lines = []
+
+        def print_interrupted_at_sent(*args, **kwargs):
+            text = ' '.join(str(a) for a in args)
+            lines.append(text)
+            if '-> Sent!' in text:
+                raise KeyboardInterrupt()
+            real_print(*args, **kwargs)
+
+        with patch('builtins.input', return_value='y'), patch('builtins.print', print_interrupted_at_sent):
+            sent = cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')
+        assert [m[0] for m in sent] == [11]
+        stop = next(t for t in lines if 'Stopped early' in t)
+        assert '1 sent, 0 skipped, 2 not sent.' in stop
+
+    def test_stop_during_the_skipped_line_counts_that_student_as_skipped(self):
+        """Ctrl-C during student 1's 'Skipped.' line: counted as skipped, not as never reached."""
+        import builtins
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        real_print = builtins.print
+        lines = []
+
+        def print_interrupted_at_skipped(*args, **kwargs):
+            text = ' '.join(str(a) for a in args)
+            lines.append(text)
+            if '-> Skipped.' in text:
+                raise KeyboardInterrupt()
+            real_print(*args, **kwargs)
+
+        with patch('builtins.input', return_value='n'), patch('builtins.print', print_interrupted_at_skipped):
+            sent = cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')
+        assert sent == []
+        stop = next(t for t in lines if 'Stopped early' in t)
+        assert '0 sent, 1 skipped, 2 not sent.' in stop
+
+    def test_failed_send_then_stop_counts_the_failure_as_failed(self, capsys):
+        """Send error for student 1 (after 'y'), Ctrl-C at student 2 -> '1 failed', not 'skipped' (the instructor said yes)."""
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.side_effect = RuntimeError('Canvas said no')
+        with patch('builtins.input', side_effect=['y', KeyboardInterrupt()]):
+            cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')
+        assert '0 sent, 0 skipped, 1 failed, 2 not sent.' in capsys.readouterr().out
+
+    def test_failed_send_is_counted_as_failed_in_the_normal_summary(self, capsys):
+        """Error for student 1, 'y' for 2, skip 3 -> '1 message(s) sent, 1 skipped, 1 failed.'"""
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.side_effect = [RuntimeError('Canvas said no'), [SimpleNamespace(id=502)]]
+        with patch('builtins.input', side_effect=['y', 'y', '']):
+            cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')
+        assert '1 message(s) sent, 1 skipped, 1 failed.' in capsys.readouterr().out
+
+    @staticmethod
+    def _print_log(tmp_path, record_glob):
+        """Patch print to log (text, whether a real-send record matching record_glob existed at that moment)."""
+        import builtins
+        printed = []
+        real_print = builtins.print
+
+        def recording_print(*args, **kwargs):
+            exists = any(f for f in tmp_path.glob(record_glob) if 'dryrun' not in f.name)
+            printed.append((' '.join(str(a) for a in args), exists))
+            real_print(*args, **kwargs)
+
+        return printed, patch('builtins.print', recording_print)
+
+    @staticmethod
+    def _assert_saved_after_write(printed):
+        texts = [t for t, _ in printed]
+        saving = next(i for i, t in enumerate(texts) if 'Saving the record' in t)
+        saved = next(i for i, t in enumerate(texts) if 'Manifest saved:' in t)
+        assert saving < saved
+        assert printed[saving][1] is False and printed[saved][1] is True
+
+    def test_follow_up_record_is_confirmed_only_after_it_is_saved(self, tmp_path):
+        """send-follow-up-question stopped after one send: 'Manifest saved' only once the record exists."""
+        quiz = TestSendTasksKeepRecordsAfterStop()._quiz(tmp_path)
+        quiz._loadQuestionInfo = lambda: {100: {'position': 2, 'keywords': 'water'}}
+        quiz._loadOpenEndedQuestions = lambda: {100: {'question_mode': 'explain', 'open_ended_question': 'Explain it.'}}
+        quiz._classifyStudentsByQuestionResult = lambda qid, df, info: {11: 'missed', 12: 'correct', 13: 'missed'}
+        printed, print_patch = self._print_log(tmp_path, 'quiz3_999_followup_sent_*.csv')
+        with patch('builtins.input', side_effect=['y', KeyboardInterrupt()]), print_patch:
+            quiz.sendFollowUpQuestions()
+        self._assert_saved_after_write(printed)
+
+    def test_course_reminder_record_is_confirmed_only_after_it_is_saved(self, tmp_path, monkeypatch):
+        """send-quiz-reminder --all stopped after one send: 'Manifest saved' only once the record exists."""
+        import canvigator_course
+        from canvigator_course import CanvigatorCourse
+        monkeypatch.setattr(canvigator_course.cu, 'is_quiz_open_for_reminder', lambda q: True)
+        q = SimpleNamespace(id=999, title='Quiz 3', points_possible=5, due_at='2099-01-01T00:00:00Z')
+        per_quiz = SimpleNamespace(_tryLoadRecentSubmissions=lambda: True, all_subs_by_question=pd.DataFrame(),
+                                   all_subs_and_events=pd.DataFrame(), _buildQuizScores=lambda: {},
+                                   _classifyStudentForQuiz=lambda *a, **k: ('no attempt', None))
+        course = CanvigatorCourse.__new__(CanvigatorCourse)
+        course.canvas = MagicMock()
+        course.canvas.create_conversation.return_value = [SimpleNamespace(id=501)]
+        course.canvas_course = SimpleNamespace(get_quizzes=lambda: [q], course_code='CSI-1000-001-12345')
+        course.config = SimpleNamespace(data_path=tmp_path)
+        course.students = TestSendTasksKeepRecordsAfterStop.STUDENTS
+        course._loadQuizForReminder = lambda quiz: (per_quiz, {})
+        printed, print_patch = self._print_log(tmp_path, 'course_reminder_sent_*.csv')
+        with patch('builtins.input', side_effect=['y', KeyboardInterrupt()]), print_patch:
+            course.sendAllQuizReminders()
+        self._assert_saved_after_write(printed)
 
 
 # ---------------------------------------------------------------------------
@@ -6907,7 +7262,7 @@ class TestMissingRubricAndExemplarReport:
         monkeypatch.setattr(canvigator_llm, '_make_client', lambda cloud=False: _fake_chat_client(fail_some))
         with caplog.at_level('WARNING'):
             canvigator_quiz.generateOpenEndedQuestions(path)
-        msgs = [r.message for r in caplog.records if 'missing a rubric or example answers' in r.message]
+        msgs = [r.message for r in caplog.records if 'missing a rubric, assessment guide or example answers' in r.message]
         assert len(msgs) == 1
         assert '2 of 6 candidates' in msgs[0]
         assert 'Q1 candidate 2' in msgs[0] and 'Q2 candidate 3' in msgs[0]
@@ -6918,16 +7273,34 @@ class TestMissingRubricAndExemplarReport:
         from canvigator_quiz import _warnMissingRubricsOrExemplars
         rubric = json.dumps({'canonical_answer': 'x', 'pass_criteria': ['y']})
         rows = [
-            {'open_ended_question': 'Explain A.', 'position': 1, 'rubric_json': rubric, 'exemplar_pass': 'p', 'exemplar_fail': ''},
-            {'open_ended_question': 'Explain B.', 'position': 1, 'rubric_json': rubric, 'exemplar_pass': '', 'exemplar_fail': 'f'},
-            {'open_ended_question': 'Explain C.', 'position': 1, 'rubric_json': rubric, 'exemplar_pass': 'p', 'exemplar_fail': 'f'},
+            {'open_ended_question': 'Explain A.', 'position': 1, 'rubric_json': rubric, 'exemplar_pass': 'p', 'exemplar_fail': '',
+             'assessment_guide': 'g'},
+            {'open_ended_question': 'Explain B.', 'position': 1, 'rubric_json': rubric, 'exemplar_pass': '', 'exemplar_fail': 'f',
+             'assessment_guide': 'g'},
+            {'open_ended_question': 'Explain C.', 'position': 1, 'rubric_json': rubric, 'exemplar_pass': 'p', 'exemplar_fail': 'f',
+             'assessment_guide': 'g'},
         ]
         with caplog.at_level('WARNING'):
             _warnMissingRubricsOrExemplars(rows)
-        msgs = [r.message for r in caplog.records if 'missing a rubric or example answers' in r.message]
+        msgs = [r.message for r in caplog.records if 'missing a rubric, assessment guide or example answers' in r.message]
         assert len(msgs) == 1
         assert '2 of 3 candidates' in msgs[0]
         assert 'Q1 candidate 1' in msgs[0] and 'Q1 candidate 2' in msgs[0] and 'Q1 candidate 3' not in msgs[0]
+
+    def test_missing_assessment_guide_is_named(self, caplog):
+        """A failed guide call leaves the guide empty: that candidate is named; one with every part isn't."""
+        import json
+        from canvigator_quiz import _warnMissingRubricsOrExemplars
+        rubric = json.dumps({'canonical_answer': 'x', 'pass_criteria': ['y']})
+        full = {'open_ended_question': 'Explain A.', 'position': 2, 'rubric_json': rubric,
+                'exemplar_pass': 'p', 'exemplar_fail': 'f', 'assessment_guide': 'g'}
+        rows = [full, {**full, 'open_ended_question': 'Explain B.', 'assessment_guide': ''}]
+        with caplog.at_level('WARNING'):
+            _warnMissingRubricsOrExemplars(rows)
+        msgs = [r.message for r in caplog.records if 'missing a rubric, assessment guide or example answers' in r.message]
+        assert len(msgs) == 1
+        assert '1 of 2 candidates is missing' in msgs[0] and 'Q2 candidate 2' in msgs[0] and 'Q2 candidate 1' not in msgs[0]
+        assert 'guide' in msgs[0]
 
     def test_complete_output_has_no_missing_warning(self, tmp_path, monkeypatch, caplog):
         """When every candidate has a rubric and exemplars, no such warning is logged."""
@@ -6939,3 +7312,77 @@ class TestMissingRubricAndExemplarReport:
         with caplog.at_level('WARNING'):
             canvigator_quiz.generateOpenEndedQuestions(path)
         assert not any('missing a rubric' in r.message for r in caplog.records)
+
+
+class TestGenerationMessagesNameQuestionsByPosition:
+    """Per-call generation warnings say 'Q2 (id 102)', as the end-of-run summaries do; the spinner counts failures."""
+
+    ROW = {'question_id': 102, 'position': 2, 'question_name': 'Q2', 'question_text': '<p>Question 2 text</p>',
+           'keywords': 'topic2', 'answers': '[]'}
+
+    @staticmethod
+    def _failing_client():
+        client = MagicMock()
+        client.chat.side_effect = ConnectionError('server unreachable')
+        return client
+
+    @pytest.mark.parametrize('call', [
+        lambda m, row, c: m.tag_question(row, c, 'model'),
+        lambda m, row, c: m.classify_question_mode(row, c, 'model'),
+        lambda m, row, c: m.generate_open_ended_candidates(row, c, 'model', 'explain'),
+        lambda m, row, c: m.generate_assessment_guide(row, c, 'model', 'explain', 'Explain it.'),
+        lambda m, row, c: m.generate_structured_rubric(row, c, 'model', 'explain', 'Explain it.'),
+        lambda m, row, c: m.generate_exemplars(row, c, 'model', 'explain', 'Explain it.',
+                                               {'canonical_answer': 'x', 'pass_criteria': ['y']}),
+    ])
+    def test_failed_call_names_the_question_by_position(self, call, caplog):
+        """A failed model call for question id 102 at position 2 is reported as 'Q2 (id 102)'."""
+        import canvigator_llm
+        with caplog.at_level('WARNING'):
+            call(canvigator_llm, dict(self.ROW), self._failing_client())
+        msgs = [r.message for r in caplog.records if 'failed for' in r.message]
+        assert msgs and all('Q2 (id 102)' in m for m in msgs), [r.message for r in caplog.records]
+
+    def test_no_candidates_warning_names_the_question_by_position(self, monkeypatch, caplog):
+        """Q2's candidate call fails -> 'No candidates generated for Q2 (id 102)'."""
+        import canvigator_llm
+        monkeypatch.setattr(canvigator_llm, '_make_client',
+                            lambda cloud=False: _fake_chat_client(lambda u: 'Question 2 text' in u))
+        with caplog.at_level('WARNING'):
+            canvigator_llm.generate_open_ended_questions(_gen_rows(3))
+        assert any('No candidates generated for Q2 (id 102)' in r.message for r in caplog.records), \
+            [r.message for r in caplog.records]
+
+    def test_skipped_question_warning_names_the_question_by_position(self, monkeypatch, caplog):
+        """An unexpected error for Q2 in the per-question loop -> 'Q2 (id 102) failed and was skipped'."""
+        import canvigator_llm
+        monkeypatch.setattr(canvigator_llm, '_make_client', lambda cloud=False: _fake_chat_client(lambda u: False))
+        real_classify = canvigator_llm.classify_question_mode
+
+        def classify(row, client, model):
+            if row.get('question_id') == 102:
+                raise ValueError('unexpected')
+            return real_classify(row, client, model)
+
+        monkeypatch.setattr(canvigator_llm, 'classify_question_mode', classify)
+        with caplog.at_level('WARNING'):
+            canvigator_llm.generate_open_ended_questions(_gen_rows(3))
+        assert any('Q2 (id 102) failed and was skipped' in r.message for r in caplog.records), \
+            [r.message for r in caplog.records]
+
+    def test_spinner_counts_only_the_questions_that_were_tagged(self, monkeypatch):
+        """3 questions, Q2's tagging fails -> 'Tagged 2 of 3 questions', not 'Tagged 3 questions'."""
+        import canvigator_llm
+        monkeypatch.setattr(canvigator_llm, '_make_client',
+                            lambda cloud=False: _fake_chat_client(lambda u: 'Question 2 text' in u))
+        done = []
+        canvigator_llm.tag_questions(_gen_rows(3), progress=(lambda i, msg: None, done.append))
+        assert done == ['Tagged 2 of 3 questions']
+
+    def test_spinner_wording_unchanged_when_all_were_tagged(self, monkeypatch):
+        """Every question tagged -> 'Tagged 3 questions'."""
+        import canvigator_llm
+        monkeypatch.setattr(canvigator_llm, '_make_client', lambda cloud=False: _fake_chat_client(lambda u: False))
+        done = []
+        canvigator_llm.tag_questions(_gen_rows(3), progress=(lambda i, msg: None, done.append))
+        assert done == ['Tagged 3 questions']

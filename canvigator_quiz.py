@@ -625,11 +625,12 @@ def _collect_timing_and_blurs(student_events, timing_by_q, blurs_by_q):
 
 
 def _warnMissingRubricsOrExemplars(results):
-    """Log one warning naming candidates whose rubric or example answers came back empty.
+    """Log one warning naming candidates whose rubric, assessment guide or example answers came back empty.
 
-    A single failed or unparseable model call leaves that candidate's rubric_json or
-    exemplar columns empty while the rest of the run succeeds; the grader then has less
-    to go on for that question, so the instructor should know before choosing it.
+    A single failed or unparseable model call leaves that candidate's rubric_json,
+    assessment_guide or exemplar columns empty while the rest of the run succeeds; the
+    grader then has less to go on for that question, so the instructor should know
+    before choosing it.
     """
     missing = []
     n_candidates = 0
@@ -644,11 +645,12 @@ def _warnMissingRubricsOrExemplars(results):
         except (TypeError, ValueError):
             rubric = {}
         no_rubric = not rubric.get('canonical_answer') and not rubric.get('pass_criteria')
-        if no_rubric or not r['exemplar_pass'] or not r['exemplar_fail']:
+        if no_rubric or not r.get('assessment_guide') or not r['exemplar_pass'] or not r['exemplar_fail']:
             missing.append(f"Q{r['position']} candidate {seen[r['position']]}")
     if missing:
         logger.warning(
-            f"{len(missing)} of {n_candidates} candidates are missing a rubric or example answers "
+            f"{len(missing)} of {n_candidates} candidates {'is' if len(missing) == 1 else 'are'} missing a rubric, "
+            f"assessment guide or example answers "
             f"({', '.join(missing)}). Choose another candidate for those questions, re-run, or fill them in by hand."
         )
 
@@ -770,9 +772,13 @@ def _quizNameFromTitle(title):
     return name.replace("/", "-")
 
 
-# Set when an interactive send was stopped early (Ctrl-C / EOF); canvigator.py then
-# exits non-zero instead of printing "Done".
+# Set when an interactive send or confirmation was stopped early (Ctrl-C / EOF);
+# canvigator.py then exits non-zero instead of printing "Done".
 SEND_STOPPED_EARLY = False
+
+# Set when the instructor answered no at a confirmation (e.g. award-bonus); canvigator.py
+# then prints "Cancelled" instead of "Done" (exit 0: a deliberate no is a normal outcome).
+TASK_CANCELLED = False
 
 
 def _bonusCommentText(p_bonus, r_bonus, bonus_val):
@@ -807,19 +813,31 @@ def _interactiveSend(canvas, messages, subject_str, header_label, send_all=False
 
     global SEND_STOPPED_EARLY
     sent_messages = []
+    # done: messages sent, skipped or failed; in_flight: a stop landed during that message's Canvas call
+    progress = {'done': 0, 'failed': 0, 'in_flight': 0}
     try:
-        _sendEach(canvas, messages, subject_str, send_all, sent_messages)
+        _sendEach(canvas, messages, subject_str, send_all, sent_messages, progress)
     except (KeyboardInterrupt, EOFError):
         SEND_STOPPED_EARLY = True
         # Return what was already sent so the caller still records it; otherwise a
         # re-run would message those students again.
-        print(f"\n\nStopped early: {len(sent_messages)} message(s) were sent and will be recorded.")
-        logger.warning(f"Interactive send interrupted after {len(sent_messages)} sent")
+        n_sent = len(sent_messages)
+        counts = [f"{n_sent} sent", f"{progress['done'] - n_sent - progress['failed']} skipped"]
+        if progress['failed']:
+            counts.append(f"{progress['failed']} failed")
+        if progress['in_flight']:
+            counts.append(f"{progress['in_flight']} may have been sent (check Canvas)")
+        counts.append(f"{len(messages) - progress['done'] - progress['in_flight']} not sent")
+        saving = " Saving the record of the sent message(s)." if n_sent else ""
+        print(f"\n\nStopped early: {', '.join(counts)}.{saving}")
+        logger.info(f"Interactive send interrupted: {', '.join(counts)}")   # the line above is the console copy
+        return sent_messages
 
     n_sent = len(sent_messages)
-    n_skipped = len(messages) - n_sent
-    print(f"\n{n_sent} message(s) sent, {n_skipped} skipped.")
-    logger.info(f"Interactive send: {n_sent} sent, {n_skipped} skipped")
+    n_skipped = len(messages) - n_sent - progress['failed']
+    failed = f", {progress['failed']} failed" if progress['failed'] else ""
+    print(f"\n{n_sent} message(s) sent, {n_skipped} skipped{failed}.")
+    logger.info(f"Interactive send: {n_sent} sent, {n_skipped} skipped{failed}")
     return sent_messages
 
 
@@ -829,8 +847,14 @@ def _inFlightStopNotice(student_name, student_id):
             "reached Canvas without being recorded: check Canvas before re-running.")
 
 
-def _sendEach(canvas, messages, subject_str, send_all, sent_messages):
-    """Prompt for and send each message, appending sent ones to ``sent_messages`` as it goes."""
+def _sendEach(canvas, messages, subject_str, send_all, sent_messages, progress):
+    """Prompt for and send each message, appending sent ones to ``sent_messages`` as it goes.
+
+    ``progress`` counts the messages finished (``done``: sent, skipped or failed), the
+    failed sends (``failed``), and a message whose Canvas call a stop interrupted
+    (``in_flight``: it may have been sent), so a stop can report each apart from the
+    messages never reached.
+    """
     for i, (student_id, student_name, message_str, reason) in enumerate(messages, 1):
         print(f"--- Student {i}/{len(messages)} ---")
         print(f"  To: {student_name} (id: {student_id}, {reason})")
@@ -850,16 +874,22 @@ def _sendEach(canvas, messages, subject_str, send_all, sent_messages):
                 )
             except KeyboardInterrupt:
                 # The message may have reached Canvas without being recorded.
+                progress['in_flight'] = 1
                 print(_inFlightStopNotice(student_name, student_id))
                 raise
             except Exception as e:
                 print(f"  -> ERROR sending: {e}\n")
                 logger.warning(f"create_conversation failed for student id={student_id}: {e}")
+                progress['done'] += 1
+                progress['failed'] += 1
                 continue
             convo_id = convos[0].id if convos else None
-            print(f"  -> Sent! (conversation_id={convo_id})\n")
+            # Record and count before printing, so a stop during the print can't lose a delivered message.
             sent_messages.append((student_id, student_name, message_str, reason, convo_id))
+            progress['done'] += 1
+            print(f"  -> Sent! (conversation_id={convo_id})\n")
         else:
+            progress['done'] += 1
             print("  -> Skipped.\n")
 
 
@@ -3182,19 +3212,42 @@ class CanvigatorQuiz:
             quiz_summary.at[row_index, 'finish'] = sub.finished_at
             quiz_summary.at[row_index, 'minutes'] = sub.time_spent / 60.0
 
-    def _confirmBonusAward(self, quiz_summary):
-        """Show what a live award-bonus run will change on Canvas and ask; True only on 'y'."""
-        awarded = quiz_summary[quiz_summary['bonus'] > 0]
+    def _confirmBonusAward(self, quiz_summary, submitted_ids):
+        """Show what a live award-bonus run will change on Canvas and ask; True only on 'y'.
+
+        Only students with a Canvas submission are counted, because the award loop walks
+        the submissions; Ctrl-C or closed input at the prompt cancels.
+        """
+        global SEND_STOPPED_EARLY, TASK_CANCELLED
+        awarded = quiz_summary[(quiz_summary['bonus'] > 0) & quiz_summary['id'].isin(submitted_ids)]
         if awarded.empty:
             return True
+        total = awarded['bonus'].sum()
         print(f"\nAbout to award bonus points on Canvas for '{self.canvas_quiz.title}': "
-              f"{len(awarded)} student(s), {awarded['bonus'].sum():g} points in total.")
-        print("Canvas replaces any bonus already on a student's attempt (it does not add), so a later "
-              "partner-only or retake-only run overwrites this one. Each student also gets a comment.")
-        if input("Award these bonus points? [y/N]: ").strip().lower() != 'y':
+              f"{len(awarded)} student(s), {total:g} point{'' if total == 1 else 's'} in total.")
+        print("Canvas replaces (does not add to) a bonus already on an attempt, so a later partner-only "
+              "or retake-only run won't add to this one and may replace it. Each student also gets a comment.")
+        try:
+            answer = input("Award these bonus points? [y/N]: ")
+        except (EOFError, KeyboardInterrupt):
+            print()   # end the prompt line that Ctrl-C / Ctrl-D left open
+            SEND_STOPPED_EARLY = True   # exit 130, as for a stopped send
+            answer = ''
+        if answer.strip().lower() != 'y':
             print("Cancelled; nothing was changed on Canvas.")
+            if not SEND_STOPPED_EARLY:
+                TASK_CANCELLED = True
             return False
         return True
+
+    @staticmethod
+    def _warnBonusWithoutSubmission(quiz_summary, submitted_ids):
+        """Print the students who earned a bonus but have no Canvas submission to put it on."""
+        missing = quiz_summary[(quiz_summary['bonus'] > 0) & ~quiz_summary['id'].isin(submitted_ids)]
+        if not missing.empty:
+            names = ", ".join(f"{r['name']} (id: {r['id']})" for _, r in missing.iterrows())
+            print(f"\nNote: {len(missing)} student(s) earned a bonus but have no Canvas submission, "
+                  f"so none is awarded: {names}")
 
     def awardBonusPoints(self, dry_run=False):
         """Award bonus points to students by setting fudge points (partner bonus, retake bonus, or both)."""
@@ -3229,7 +3282,10 @@ class CanvigatorQuiz:
         quiz_summary['start'] = 'n/a'
         quiz_summary['finish'] = 'n/a'
         quiz_summary['minutes'] = 0.0
-        quiz_summary['score_w_bonus'] = 0.0
+        # Until a bonus is given on Canvas, a student's score is unchanged (e.g. no Canvas submission to put it on).
+        # astype(float): a whole-number score column would otherwise reject a fractional bonus (e.g. 8 + 1.5).
+        quiz_summary['score_w_bonus'] = quiz_summary['score'].astype(float)
+        quiz_summary['bonus_awarded'] = 0.0
 
         # Sort quiz_summary by the second word in 'name' column
         quiz_summary['lastname'] = quiz_summary['name'].str.split().str[1]
@@ -3237,7 +3293,12 @@ class CanvigatorQuiz:
         quiz_summary.drop(columns='lastname', inplace=True)
         quiz_summary.reset_index(drop=True, inplace=True)
 
-        if not dry_run and not self._confirmBonusAward(quiz_summary):
+        # The awards walk Canvas submissions, so count and confirm against the same list.
+        subs = list(self.canvas_quiz.get_submissions())
+        submitted_ids = {sub.user_id for sub in subs}
+        self._warnBonusWithoutSubmission(quiz_summary, submitted_ids)
+
+        if not dry_run and not self._confirmBonusAward(quiz_summary, submitted_ids):
             return
 
         # Get the Canvas Assignment corresponding to this quiz (needed for leaving submission comments)
@@ -3246,10 +3307,13 @@ class CanvigatorQuiz:
         if dry_run:
             print("\n=== DRY RUN MODE - No changes will be made to Canvas ===\n")
 
-        subs = self.canvas_quiz.get_submissions()
-        for _, sub in enumerate(subs):
+        for sub in subs:
             # Get row from quiz_summary where column 'id' matches sub.user_id
             row = quiz_summary[quiz_summary['id'] == sub.user_id]
+            if row.empty:
+                # e.g. the Test Student: on Canvas but not in the quiz report, so there's no bonus to give
+                logger.info(f"Skipping submission from user {sub.user_id}: not in the quiz report")
+                continue
 
             # Canvas may return a lower score than the student_analysis report if the
             # student retook the quiz and did worse than on their best attempt(s); log a note when they differ.
@@ -3305,6 +3369,7 @@ class CanvigatorQuiz:
                         logger.info(f"Awarded {bonus_val} bonus to student {sub.user_id}")
 
                 quiz_summary.at[row.index[0], 'score_w_bonus'] = row['score'].values[0] + bonus_val
+                quiz_summary.at[row.index[0], 'bonus_awarded'] = bonus_val
 
             else:
                 quiz_summary.at[row.index[0], 'score_w_bonus'] = row['score'].values[0]
@@ -3315,3 +3380,6 @@ class CanvigatorQuiz:
 
         if dry_run:
             print(f"\n[DRY RUN] No changes were made to Canvas. Review output: {quiz_summary_csv}")
+        else:
+            n_awarded = int((quiz_summary['bonus_awarded'] > 0).sum())
+            print(f"\nAwarded bonus points to {n_awarded} student(s) on Canvas. Scores saved: {quiz_summary_csv}")
