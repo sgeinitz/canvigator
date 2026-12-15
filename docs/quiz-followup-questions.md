@@ -176,6 +176,11 @@ If tagging fails for some questions, Canvigator logs a warning naming them
 account without credit stops the run at once, and no tagged file is saved when
 every question fails.
 
+For a question with empty `keywords`, follow-up generation and grading leave the
+topic line out of their prompts, and the digest counts no tag for it. The
+messages to students are not adjusted: the follow-up message and the reminder
+show an empty topic for it, so fill in the cell or tag again before sending.
+
 Pass `--all` to skip the interactive quiz prompt and export every quiz in the
 selected course — one CSV per quiz, using each quiz's own filename prefix.
 `--all` and `--tag` can be used independently or together. With both, a quiz
@@ -260,6 +265,8 @@ two candidates for the same question), `open_ended_question`,
 `assessment_guide`, `rubric_json`,
 `exemplar_pass`, `exemplar_pass_note`, `exemplar_fail`, `exemplar_fail_note`,
 `original_question_text`.
+
+An empty `question_mode` cell is read as `explain`.
 
 ---
 

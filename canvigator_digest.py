@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 
-from canvigator_utils import find_csvs_in_window, find_latest_csv, today_str
+from canvigator_utils import blank_empty_cells, cell_text, find_csvs_in_window, find_latest_csv, today_str
 from canvigator_assignment import _collectUniqueTags
 from canvigator_llm import (
     DEFAULT_MODEL,
@@ -155,6 +155,7 @@ def _loadQuizMisses(data_path, since_date):
         if 'keywords' not in tags_df.columns or 'question_id' not in tags_df.columns:
             logger.warning(f"{tags_path.name}: missing keywords/question_id; skipping.")
             continue
+        blank_empty_cells(tags_df, ['keywords'])   # an untagged question has no tags, not one called "nan"
 
         kw_by_qid = {}
         for _, row in tags_df.iterrows():
@@ -337,18 +338,20 @@ def _buildFollowupThemePrompt(quiz_name, question_id, focus_rows, mode):
         "Responses (newest first):",
     ]
     for i, row in enumerate(capped, start=1):
-        result = row.get('result', '')
-        confidence = row.get('confidence', '')
-        parts.append(f"\nStudent {i} (result={result}, confidence={confidence}):")
+        # cell_text: these rows come from the assessments CSV, where an empty cell is NaN, not ''.
+        result = cell_text(row.get('result'))
+        confidence = cell_text(row.get('confidence'))
+        known = ', '.join(f"{name}={value}" for name, value in (('result', result), ('confidence', confidence)) if value)
+        parts.append(f"\nStudent {i} ({known}):" if known else f"\nStudent {i}:")
         if mode == 'explain':
-            transcript = str(row.get('transcript') or '').strip()
+            transcript = cell_text(row.get('transcript'))
             if transcript:
                 parts.append(f"  Transcript: {transcript}")
-            feedback = str(row.get('feedback') or '').strip()
+            feedback = cell_text(row.get('feedback'))
             if feedback:
                 parts.append(f"  Grader feedback: {feedback}")
         else:
-            feedback = str(row.get('feedback') or '').strip()
+            feedback = cell_text(row.get('feedback'))
             if feedback:
                 parts.append(f"  Grader feedback: {feedback}")
         crit_block = _summarizeCriteriaEvaluations(row.get('criteria_evaluations'))
