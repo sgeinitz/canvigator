@@ -6955,6 +6955,111 @@ class TestStoppedSendOutput:
         self._assert_saved_after_write(printed)
 
 
+class TestStopDuringTheSendSummary:
+    """A Ctrl-C while a send's closing summary is written (the sends are over) must not lose the record."""
+
+    MESSAGES = [(11, 'Ann Lee', 'm1', 'missed'), (12, 'Bo Diaz', 'm2', 'missed'), (13, 'Cy Park', 'm3', 'missed')]
+
+    @staticmethod
+    def _interrupt_print_at(marker):
+        """Patch print to raise KeyboardInterrupt instead of printing the first line that contains ``marker``."""
+        import builtins
+        real_print = builtins.print
+        hits = []
+
+        def interrupted_print(*args, **kwargs):
+            if marker in ' '.join(str(a) for a in args) and not hits:
+                hits.append(1)
+                raise KeyboardInterrupt()
+            real_print(*args, **kwargs)
+
+        return patch('builtins.print', interrupted_print)
+
+    @staticmethod
+    def _interrupt_log_at(marker):
+        """Patch canvigator_quiz's logger.info to raise KeyboardInterrupt on the first message that contains ``marker``."""
+        import canvigator_quiz as cq
+        real_info = cq.logger.info
+        hits = []
+
+        def interrupted_info(msg, *args, **kwargs):
+            if marker in str(msg) and not hits:
+                hits.append(1)
+                raise KeyboardInterrupt()
+            real_info(msg, *args, **kwargs)
+
+        return patch.object(cq.logger, 'info', interrupted_info)
+
+    @staticmethod
+    def _run(task):
+        """Run a send task; a Ctrl-C that escapes it fails the test (instead of stopping pytest)."""
+        try:
+            task()
+        except KeyboardInterrupt:
+            pytest.fail("The Ctrl-C escaped the send task, so the record of the sent messages was never saved")
+
+    @pytest.mark.parametrize('interrupt_at', ['print', 'log'])
+    def test_follow_up_record_has_the_delivered_conversations(self, interrupt_at, tmp_path):
+        """send-follow-up-question: every send done, Ctrl-C at the final summary -> the manifest is saved; a re-run skips them."""
+        import canvigator_quiz as cq
+        quiz = TestSendTasksKeepRecordsAfterStop()._quiz(tmp_path)
+        quiz._loadQuestionInfo = lambda: {100: {'position': 2, 'keywords': 'water'}}
+        quiz._loadOpenEndedQuestions = lambda: {100: {'question_mode': 'explain', 'open_ended_question': 'Explain it.'}}
+        quiz._classifyStudentsByQuestionResult = lambda qid, df, info: {11: 'missed', 12: 'correct', 13: 'missed'}
+        quiz.canvas.create_conversation.side_effect = lambda ids, *a, **k: [SimpleNamespace(id=500 + int(ids[0]))]
+        interrupt = (self._interrupt_print_at('message(s) sent,') if interrupt_at == 'print'
+                     else self._interrupt_log_at('Interactive send:'))
+        with patch('builtins.input', side_effect=['y', '', 'y']), interrupt:
+            self._run(quiz.sendFollowUpQuestions)
+        files = list(tmp_path.glob('quiz3_999_followup_sent_*.csv'))
+        assert len(files) == 1
+        record = pd.read_csv(files[0])
+        assert record['student_id'].tolist() == [11, 13]
+        assert record['conversation_id'].tolist() == [511, 513]
+        assert cq.SEND_STOPPED_EARLY is True   # the instructor pressed Ctrl-C, so the CLI exits 130
+
+        quiz.canvas.create_conversation.reset_mock()
+        with patch('builtins.input', return_value='y'):
+            quiz.sendFollowUpQuestions()
+        assert TestSendTasksKeepRecordsAfterStop._sent_to(quiz.canvas) == [12]   # 11 and 13 are not messaged twice
+
+    def test_reminder_log_is_saved_when_the_final_summary_is_interrupted(self, tmp_path):
+        """send-quiz-reminder: both sends done, Ctrl-C at the final summary -> the reminder log lists both students."""
+        quiz = TestSendTasksKeepRecordsAfterStop()._quiz(tmp_path)
+        quiz.canvas_course.students = TestSendTasksKeepRecordsAfterStop.STUDENTS[:2]
+        quiz._loadQuestionInfo = lambda: {}
+        quiz._buildQuizScores = lambda: {}
+        quiz._classifyStudentForQuiz = lambda *a, **k: ('no attempt', None)
+        with patch('builtins.input', return_value='y'), self._interrupt_print_at('message(s) sent,'):
+            self._run(quiz.sendQuizReminders)
+        files = [f for f in tmp_path.glob('quiz3_999_reminder_sent_*.csv') if 'dryrun' not in f.name]
+        assert len(files) == 1
+        assert pd.read_csv(files[0])['student_id'].tolist() == [11, 12]
+
+    def test_interrupted_final_summary_reports_the_counts_and_the_save(self, capsys):
+        """Ctrl-C at the final summary: the stop line gives the counts (nothing left unsent) and says the record is saved."""
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.return_value = [SimpleNamespace(id=501)]
+        sent = []
+        with patch('builtins.input', side_effect=['y', '', 'y']), self._interrupt_print_at('message(s) sent,'):
+            self._run(lambda: sent.extend(cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')))
+        assert [m[0] for m in sent] == [11, 13]
+        out = capsys.readouterr().out
+        assert 'Stopped early: 2 sent, 1 skipped, 0 not sent. Saving the record of the sent message(s).' in out
+
+    def test_second_ctrl_c_during_the_stop_summary_still_returns_what_was_sent(self):
+        """'y', Ctrl-C at student 2's prompt, Ctrl-C again while 'Stopped early' prints: student 1's send is still returned."""
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.return_value = [SimpleNamespace(id=501)]
+        sent = []
+        with patch('builtins.input', side_effect=['y', KeyboardInterrupt()]), self._interrupt_print_at('Stopped early'):
+            self._run(lambda: sent.extend(cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')))
+        assert [m[:2] + m[4:] for m in sent] == [(11, 'Ann Lee', 501)]
+        assert cq.SEND_STOPPED_EARLY is True
+
+
 # ---------------------------------------------------------------------------
 # Follow-up generation: account errors, all-failed runs
 # ---------------------------------------------------------------------------

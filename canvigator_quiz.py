@@ -817,27 +817,30 @@ def _interactiveSend(canvas, messages, subject_str, header_label, send_all=False
     progress = {'done': 0, 'failed': 0, 'in_flight': 0}
     try:
         _sendEach(canvas, messages, subject_str, send_all, sent_messages, progress)
+        # The closing summary is inside the try too: a Ctrl-C while it is written comes after
+        # the sends, so it has to return them like a stop in the loop does.
+        n_sent = len(sent_messages)
+        n_skipped = len(messages) - n_sent - progress['failed']
+        failed = f", {progress['failed']} failed" if progress['failed'] else ""
+        print(f"\n{n_sent} message(s) sent, {n_skipped} skipped{failed}.")
+        logger.info(f"Interactive send: {n_sent} sent, {n_skipped} skipped{failed}")
     except (KeyboardInterrupt, EOFError):
         SEND_STOPPED_EARLY = True
         # Return what was already sent so the caller still records it; otherwise a
         # re-run would message those students again.
-        n_sent = len(sent_messages)
-        counts = [f"{n_sent} sent", f"{progress['done'] - n_sent - progress['failed']} skipped"]
-        if progress['failed']:
-            counts.append(f"{progress['failed']} failed")
-        if progress['in_flight']:
-            counts.append(f"{progress['in_flight']} may have been sent (check Canvas)")
-        counts.append(f"{len(messages) - progress['done'] - progress['in_flight']} not sent")
-        saving = " Saving the record of the sent message(s)." if n_sent else ""
-        print(f"\n\nStopped early: {', '.join(counts)}.{saving}")
-        logger.info(f"Interactive send interrupted: {', '.join(counts)}")   # the line above is the console copy
-        return sent_messages
-
-    n_sent = len(sent_messages)
-    n_skipped = len(messages) - n_sent - progress['failed']
-    failed = f", {progress['failed']} failed" if progress['failed'] else ""
-    print(f"\n{n_sent} message(s) sent, {n_skipped} skipped{failed}.")
-    logger.info(f"Interactive send: {n_sent} sent, {n_skipped} skipped{failed}")
+        try:
+            n_sent = len(sent_messages)
+            counts = [f"{n_sent} sent", f"{progress['done'] - n_sent - progress['failed']} skipped"]
+            if progress['failed']:
+                counts.append(f"{progress['failed']} failed")
+            if progress['in_flight']:
+                counts.append(f"{progress['in_flight']} may have been sent (check Canvas)")
+            counts.append(f"{len(messages) - progress['done'] - progress['in_flight']} not sent")
+            saving = " Saving the record of the sent message(s)." if n_sent else ""
+            print(f"\n\nStopped early: {', '.join(counts)}.{saving}")
+            logger.info(f"Interactive send interrupted: {', '.join(counts)}")   # the line above is the console copy
+        except KeyboardInterrupt:
+            pass   # a second Ctrl-C, while the stop summary is written: what was sent is still returned
     return sent_messages
 
 
