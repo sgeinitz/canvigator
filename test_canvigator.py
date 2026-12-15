@@ -6460,6 +6460,76 @@ class TestAwardBonusConfirmation:
         stranger.update_score_and_comments.assert_not_called()
         assert len(list(tmp_path.glob('*_scores_w_bonus_*.csv'))) == 1
 
+    @staticmethod
+    def _note(out):
+        """Return only the 'Note:' line, so nothing else printed (e.g. the temp path of the scores CSV) can match."""
+        return next((line for line in out.splitlines() if line.startswith('Note:')), '')
+
+    NOTE = 'Note: {} student(s) earned a bonus but have no Canvas submission, so none is awarded: '
+
+    def test_qualifier_gone_from_the_report_and_from_canvas_is_listed(self, tmp_path, capsys):
+        """Saved attempts qualify 105 (retake) and 4000008 (partner); neither is in the fresh report or on Canvas -> both listed."""
+        quiz, sub = self._quiz(tmp_path)
+        quiz.df_paired_students = pd.DataFrame({'id': [11, 12, 4000008], 'bonus': [1.0, 0.5, 0.5]})
+        quiz.df_retake_students = pd.DataFrame({'id': [105], 'retake_bonus': [0.75]})
+        quiz.quiz_df = pd.DataFrame({'name': ['Ann Lee', 'Bo Diaz'], 'id': [11, 12],
+                                     'n_correct': [3, 2], 'n_incorrect': [1, 2], 'score': [3.0, 2.0]})
+        # As the real attempts data: every row carries the name the student had in the report when it was fetched.
+        quiz._loadAllSubmissions = lambda: pd.DataFrame({'name': ['Ann Lee', 'Bo Diaz', 'Cy Park', 'Dee Ray'], 'id': [11, 12, 4000008, 105],
+                                                         'score': [3.0, 2.0, 4.0, 1.0], 'attempt': [1, 1, 1, 1]})
+        with patch('builtins.input', return_value='y'):
+            quiz.awardBonusPoints(dry_run=False)
+        out = capsys.readouterr().out
+        # Bo is in the report (listed as before); the two who left it follow in id order, by their saved names.
+        assert self._note(out) == self.NOTE.format(3) + ('Bo Diaz (id: 12), Dee Ray (id: 105, not in the quiz report), '
+                                                         'Cy Park (id: 4000008, not in the quiz report)')
+        assert '1 student(s), 1 point in total' in out   # the confirmation still counts only Ann, who can be awarded
+        sub.update_score_and_comments.assert_called_once()
+        assert 'Awarded bonus points to 1 student(s) on Canvas.' in out
+
+    @pytest.mark.parametrize('attempts', [
+        {'name': ['Ann Lee', float('nan')], 'id': [11, 99], 'score': [3.0, 4.0], 'attempt': [1, 1]},   # the saved name is blank
+        {'id': [11, 99], 'score': [3.0, 4.0], 'attempt': [1, 1]},                                      # no name column at all
+    ])
+    def test_gone_qualifier_without_a_saved_name_is_listed_by_id(self, attempts, tmp_path, capsys):
+        """No usable name for 99 in the attempts data -> the id alone (not 'nan')."""
+        quiz, sub = self._quiz(tmp_path)
+        quiz.df_paired_students = pd.DataFrame({'id': [11, 99], 'bonus': [1.0, 0.5]})
+        quiz._loadAllSubmissions = lambda: pd.DataFrame(attempts)
+        quiz.awardBonusPoints(dry_run=True)
+        assert self._note(capsys.readouterr().out) == self.NOTE.format(1) + 'id: 99 (not in the quiz report)'
+
+    def test_qualifier_in_both_detections_is_listed_once_and_a_zero_bonus_not_at_all(self, tmp_path, capsys):
+        """99 earned a partner and a retake bonus -> one entry; 97's bonus is 0 -> no entry."""
+        quiz, sub = self._quiz(tmp_path)
+        quiz.df_paired_students = pd.DataFrame({'id': [11, 97, 99], 'bonus': [1.0, 0.0, 0.5]})
+        quiz.df_retake_students = pd.DataFrame({'id': [99], 'retake_bonus': [0.75]})
+        quiz.awardBonusPoints(dry_run=True)
+        assert self._note(capsys.readouterr().out) == self.NOTE.format(1) + 'id: 99 (not in the quiz report)'
+
+    def test_retake_only_run_lists_a_gone_retaker(self, tmp_path, capsys):
+        """award-bonus-retake-only never runs partner detection (no partner frame): a gone retake qualifier is still listed."""
+        quiz, sub = self._quiz(tmp_path)
+        del quiz.df_paired_students
+        quiz.df_retake_students = pd.DataFrame({'id': [11, 98], 'retake_bonus': [0.75, 0.75]})
+        quiz.awardBonusPoints(dry_run=True)
+        assert self._note(capsys.readouterr().out) == self.NOTE.format(1) + 'id: 98 (not in the quiz report)'
+
+    def test_qualifier_with_a_canvas_submission_is_not_listed_as_having_none(self, tmp_path, capsys):
+        """99 qualified and left the report, but Canvas still lists a submission -> not in the 'no Canvas submission' note."""
+        quiz, sub = self._quiz(tmp_path)
+        quiz.df_paired_students = pd.DataFrame({'id': [11, 99], 'bonus': [1.0, 0.5]})
+        other = MagicMock(user_id=99, score=1.0, attempt=1, started_at='s', finished_at='f', time_spent=60)
+        quiz.canvas_quiz.get_submissions = lambda: [other, sub]
+        quiz.awardBonusPoints(dry_run=True)
+        assert 'have no Canvas submission' not in capsys.readouterr().out
+
+    def test_no_note_when_every_qualifier_has_a_submission(self, tmp_path, capsys):
+        """The usual case (a guard, unchanged by the fix): the one qualifier is in the report and on Canvas -> no note."""
+        quiz, sub = self._quiz(tmp_path)
+        quiz.awardBonusPoints(dry_run=True)
+        assert 'earned a bonus but' not in capsys.readouterr().out
+
     @pytest.mark.parametrize('stop', [EOFError, KeyboardInterrupt])
     def test_closed_input_or_ctrl_c_at_the_prompt_cancels(self, tmp_path, stop, capsys):
         """Ctrl-D (closed input) or Ctrl-C at the [y/N] prompt -> 'Cancelled', nothing on Canvas, no scores CSV."""

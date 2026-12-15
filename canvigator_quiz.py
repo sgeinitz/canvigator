@@ -3275,14 +3275,41 @@ class CanvigatorQuiz:
             return False
         return True
 
-    @staticmethod
-    def _warnBonusWithoutSubmission(quiz_summary, submitted_ids):
-        """Print the students who earned a bonus but have no Canvas submission to put it on."""
-        missing = quiz_summary[(quiz_summary['bonus'] > 0) & ~quiz_summary['id'].isin(submitted_ids)]
-        if not missing.empty:
-            names = ", ".join(f"{r['name']} (id: {r['id']})" for _, r in missing.iterrows())
-            print(f"\nNote: {len(missing)} student(s) earned a bonus but have no Canvas submission, "
-                  f"so none is awarded: {names}")
+    def _detectedBonusIds(self):
+        """Return the ids that partner and/or retake detection gave a bonus above 0.
+
+        Detection can run on saved attempts, so an id here need not be in the fresh quiz report.
+        """
+        ids = set()
+        for frame, column in ((getattr(self, 'df_paired_students', None), 'bonus'),
+                              (getattr(self, 'df_retake_students', None), 'retake_bonus')):
+            if frame is not None:
+                ids.update(frame.loc[frame[column] > 0, 'id'].tolist())
+        return ids
+
+    def _warnBonusWithoutSubmission(self, quiz_summary, submitted_ids, subs_df):
+        """Print the students who earned a bonus but have no Canvas submission to put it on.
+
+        Starts from the ids detection gave a bonus, not from the quiz report: a qualifier found
+        in saved attempts who has since left both the report and Canvas's submissions (the set
+        ``submitted_ids``) has no row in ``quiz_summary``. Such a student is listed after the
+        others, by the name the attempts data (``subs_df``) holds for them, or by id alone.
+        """
+        missing = self._detectedBonusIds() - submitted_ids
+        in_report = quiz_summary[quiz_summary['id'].isin(missing)]
+        listed = [f"{r['name']} (id: {r['id']})" for _, r in in_report.iterrows()]
+        saved_names = {}
+        if 'name' in subs_df.columns:
+            named = subs_df.dropna(subset=['name'])
+            saved_names = dict(zip(named['id'], named['name']))
+        for sid in sorted(missing - set(quiz_summary['id'])):
+            if sid in saved_names:
+                listed.append(f"{saved_names[sid]} (id: {sid}, not in the quiz report)")
+            else:
+                listed.append(f"id: {sid} (not in the quiz report)")
+        if listed:
+            print(f"\nNote: {len(listed)} student(s) earned a bonus but have no Canvas submission, "
+                  f"so none is awarded: {', '.join(listed)}")
 
     def awardBonusPoints(self, dry_run=False):
         """Award bonus points to students by setting fudge points (partner bonus, retake bonus, or both)."""
@@ -3331,7 +3358,7 @@ class CanvigatorQuiz:
         # The awards walk Canvas submissions, so count and confirm against the same list.
         subs = list(self.canvas_quiz.get_submissions())
         submitted_ids = {sub.user_id for sub in subs}
-        self._warnBonusWithoutSubmission(quiz_summary, submitted_ids)
+        self._warnBonusWithoutSubmission(quiz_summary, submitted_ids, subs_df)
 
         if not dry_run and not self._confirmBonusAward(quiz_summary, submitted_ids):
             return

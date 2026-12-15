@@ -103,7 +103,11 @@ awards ends by saying how many students got a bonus and where the scores CSV
 was saved. Only students with a Canvas
 submission for the quiz are counted and awarded; any student who earned a
 bonus but has no submission is named and skipped (if none is left, nothing is
-asked and nothing is awarded).
+asked and nothing is awarded). That includes a student who qualified from
+submissions saved in the last 10 minutes (a run reuses those, e.g. after a dry
+run) but is no longer in the quiz report or among Canvas's submissions: they
+are listed by the name saved with those submissions, or by id alone, marked
+"not in the quiz report".
 
 ---
 
