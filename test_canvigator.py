@@ -8079,6 +8079,95 @@ class TestEmptyCellsAreNotNan:
         assert mode == 'explain'
         assert set(exemplars.values()) == {''}
 
+    def _write_open_ended(self, data_path, rows, legacy=False):
+        """Save an open-ended CSV from (selected_question, question_id, open_ended_question) tuples."""
+        frame = pd.DataFrame([{'selected_question': sel, 'question_id': qid, 'question_mode': 'explain',
+                               'open_ended_question': text, 'keywords': 'k', 'original_question_text': 'orig'}
+                              for sel, qid, text in rows])
+        if legacy:
+            frame = frame.drop(columns='selected_question')
+        frame.to_csv(data_path / 'quiz3_999_open_ended_20260101.csv', index=False)
+
+    @pytest.mark.parametrize('text', ['', '   '])
+    def test_selected_row_without_a_question_is_skipped_and_named(self, text, tmp_path, caplog):
+        """A selected row whose question cell is empty is not used; one warning says why, and other questions still load."""
+        self._write_open_ended(tmp_path, [(1, 100, text), (0, 100, 'Explain it.'), (0, 100, ''), (1, 200, 'Draw a heap.')])
+        with caplog.at_level('WARNING'):
+            rows = _bare_quiz(tmp_path)._loadOpenEndedQuestions()
+        assert list(rows) == [200]
+        assert rows[200]['open_ended_question'] == 'Draw a heap.'
+        # One warning, not also "no `selected_question` row marked" for the same question. Its wording prepares the
+        # tasks' own next line ("No `selected_question=1` rows found"), which would otherwise contradict it.
+        assert [r.message for r in caplog.records] == [
+            "quiz3_999_open_ended_20260101.csv: question_id(s) [100]: a row marked selected_question=1 has no question "
+            "text, so it is ignored as if it were not marked. Fill in its question or select another candidate."]
+
+    @pytest.mark.parametrize('rows', [[(1, 100, 'Explain it.'), (1, 100, '')], [(1, 100, ''), (1, 100, 'Explain it.')]])
+    def test_selected_row_without_a_question_does_not_hide_another_selected_row(self, rows, tmp_path, caplog):
+        """Two rows selected for one question, one of them empty, in either order: the one with a question is used."""
+        self._write_open_ended(tmp_path, rows)
+        with caplog.at_level('WARNING'):
+            loaded = _bare_quiz(tmp_path)._loadOpenEndedQuestions()
+        assert loaded[100]['open_ended_question'] == 'Explain it.'
+        assert len(caplog.records) == 1 and 'is ignored as if it were not marked' in caplog.records[0].message
+
+    def test_unselected_empty_candidates_are_not_reported(self, tmp_path, caplog):
+        """Empty rows that are not selected (generation pads a short list with them) raise no warning."""
+        self._write_open_ended(tmp_path, [(1, 100, 'Explain it.'), (0, 100, ''), (0, 100, '')])
+        with caplog.at_level('WARNING'):
+            rows = _bare_quiz(tmp_path)._loadOpenEndedQuestions()
+        assert list(rows) == [100] and caplog.records == []
+
+    def test_old_format_row_without_a_question_is_skipped_and_named(self, tmp_path, caplog):
+        """In the old one-row-per-question format, a row with an empty question is skipped the same way."""
+        self._write_open_ended(tmp_path, [(1, 100, ''), (1, 200, 'Draw a heap.')], legacy=True)
+        with caplog.at_level('WARNING'):
+            rows = _bare_quiz(tmp_path)._loadOpenEndedQuestions()
+        assert list(rows) == [200]
+        assert len(caplog.records) == 1
+        message = caplog.records[0].message
+        assert message.endswith('question_id(s) [100]: the row has no question text, so it is ignored.')
+        assert 'selected' not in message and 'candidate' not in message   # this format has neither
+
+    def test_no_assignment_is_created_from_a_selected_row_without_a_question(self, tmp_path, capsys):
+        """create-follow-up-assignment used to offer an assignment whose question text was 'nan'; now it creates nothing."""
+        import canvigator_followup as cf
+        quiz = _followup_quiz(tmp_path)
+        self._write_open_ended(tmp_path, [(1, 100, ''), (0, 100, 'Explain it.')])
+        with patch('builtins.input', side_effect=AssertionError('nothing should be asked')):
+            cf.createFollowUpAssignment(quiz)
+        quiz.canvas_course.canvas_course.create_assignment.assert_not_called()
+        out = capsys.readouterr().out
+        assert 'No `selected_question=1` rows found' in out
+        assert not _mentions_nan(out)
+
+    @pytest.mark.parametrize('selected_text, n_sent', [('Explain it.', 1), ('', 0)])
+    def test_no_follow_up_is_sent_from_a_selected_row_without_a_question(self, selected_text, n_sent, tmp_path, capsys):
+        """send-follow-up-question used to end in a TypeError on such a row; now it sends nothing.
+
+        The same run with a question in the selected row does send, so "nothing sent" is not an accident of the setup.
+        """
+        rows = [{'selected_question': sel, 'question_id': 100, 'question_mode': 'explain', 'open_ended_question': text,
+                 'keywords': 'k', 'original_question_text': 'orig'} for sel, text in ((1, selected_text), (0, 'Explain something else.'))]
+        quiz, out = self._send_follow_up(tmp_path, rows, capsys)
+        assert quiz.canvas.create_conversation.call_count == n_sent
+        assert ('No `selected_question=1` rows found' in out) == (n_sent == 0)
+        assert not _mentions_nan(out)
+
+    def test_replies_to_a_question_whose_selected_row_has_no_text_are_not_graded(self, tmp_path, capsys, monkeypatch):
+        """assess-replies skips the replies to such a question (no model call) and says which question."""
+        import canvigator_llm
+        quiz = _followup_quiz(tmp_path)
+        self._write_open_ended(tmp_path, [(1, 100, ''), (0, 100, 'Explain it.')])
+        pd.DataFrame([{'student_id': 1, 'student_name': 'Ann Lee', 'question_id': 100, 'question_mode': 'explain',
+                       'conversation_id': 511, 'message_id': 9, 'reply_text': '', 'audio_path': 'a.wav',
+                       'attachment_path': '', 'latest': True}]).to_csv(
+            tmp_path / 'quiz3_999_followup_replies_20260102.csv', index=False)
+        monkeypatch.setattr(canvigator_llm, 'assess_replies', MagicMock(side_effect=AssertionError('nothing should be graded')))
+        quiz.getFollowUpReplies = lambda **_kw: None   # the replies file above stands in for the fetch from Canvas
+        quiz.assessFollowUpReplies()
+        assert 'No selected open-ended question found for question_id 100' in capsys.readouterr().out
+
     def test_digest_does_not_count_misses_on_a_tag_called_nan(self, tmp_path):
         """A missed question with an empty keywords cell adds no tag to the digest's miss counts."""
         from datetime import date

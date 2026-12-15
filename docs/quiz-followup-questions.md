@@ -253,6 +253,11 @@ those questions (e.g. "1 of 3 questions got no candidates (Q2)") and leaves thei
 rows empty; re-run to retry. A rejected key or an account without credit stops
 the run at once, and no file is saved when every question fails.
 
+Grading leaves out whatever a selected row doesn't have (guide, rubric, example
+answers). A selected row whose `open_ended_question` cell is empty is not used:
+the send, assignment and grading tasks skip it with a warning naming the
+question.
+
 | | Files |
 |---|---|
 | **Input** | `data/<course>/<quiz>_<id>_questions_w_tags_YYYYMMDD.csv` (from `get-quiz-questions --tag`) |

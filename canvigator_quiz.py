@@ -675,6 +675,29 @@ _OPEN_ENDED_TEXT_COLUMNS = ['keywords', 'question_mode', 'assessment_guide', 'ru
                             'exemplar_pass_note', 'exemplar_fail', 'exemplar_fail_note', 'original_question_text']
 
 
+def _dropRowsWithoutQuestionText(df, file_name):
+    """Drop the rows of an open-ended CSV that would be used but have no question text.
+
+    Those are the rows with ``selected_question == 1`` (every row, in the old format without that column) whose
+    ``open_ended_question`` cell is empty. Used as it was, such a cell (NaN) reached create-follow-up-assignment as
+    a question reading "nan" and ended send-follow-up-question in a TypeError. Returns the rows that are left and
+    the question ids that were dropped; one warning names those. The tasks then print their usual lines for a
+    question with nothing selected, so the warning says that the row counts as not marked.
+    """
+    text = df['open_ended_question']
+    no_text = text.isna() | (text.astype(str).str.strip() == '')
+    selected = 'selected_question' in df.columns
+    if selected:
+        no_text &= df['selected_question'] == 1
+    qids = {int(q) for q in df.loc[no_text, 'question_id'].dropna()} if 'question_id' in df.columns else set()
+    if qids:
+        which = "a row marked selected_question=1" if selected else "the row"
+        effect = ("so it is ignored as if it were not marked. Fill in its question or select another candidate."
+                  if selected else "so it is ignored.")
+        logger.warning(f"{file_name}: question_id(s) {sorted(qids)}: {which} has no question text, {effect}")
+    return df[~no_text], qids
+
+
 def generateOpenEndedQuestions(tagged_csv_path):
     """Generate open-ended questions from a *_questions_w_tags_*.csv.
 
@@ -1690,12 +1713,13 @@ class CanvigatorQuiz:
         # recorded it that way, and the reply was then graded as a drawing.
         if 'question_mode' in df.columns:
             df.loc[df['question_mode'].astype(str).str.strip() == '', 'question_mode'] = 'explain'
+        df, no_text_qids = _dropRowsWithoutQuestionText(df, latest_file.name)
 
         if 'selected_question' in df.columns:
             selected = df[df['selected_question'] == 1]
             all_qids = {int(q) for q in df['question_id'].dropna().unique()}
             chosen_qids = {int(q) for q in selected['question_id'].dropna().unique()}
-            missing = all_qids - chosen_qids
+            missing = all_qids - chosen_qids - no_text_qids   # those already have their own warning
             if missing:
                 logger.warning(
                     f"{latest_file.name}: no `selected_question` row marked for question_id(s) "
