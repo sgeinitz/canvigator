@@ -4,6 +4,7 @@ import logging
 import csv
 import glob
 import requests
+import urllib3
 import math
 import numpy as np
 import pandas as pd
@@ -799,8 +800,8 @@ def _interactiveSend(canvas, messages, subject_str, header_label, send_all=False
     including a bare Enter, skips. With ``send_all=True``, the per-student
     prompt is bypassed and every message is sent. Returns the list of
     messages actually sent as 5-tuples (..., conversation_id). A send that
-    Canvas gave no answer to (a timeout) is not in the list: no conversation
-    id came back to record.
+    Canvas gave no answer to (a timeout or a dropped connection) is not in
+    the list: no conversation id came back to record.
     """
     if not messages:
         print("No messages to send!")
@@ -815,7 +816,7 @@ def _interactiveSend(canvas, messages, subject_str, header_label, send_all=False
 
     global SEND_STOPPED_EARLY
     sent_messages = []
-    # done: messages sent, skipped, failed or unconfirmed; unconfirmed: Canvas gave no answer in time;
+    # done: messages sent, skipped, failed or unconfirmed; unconfirmed: Canvas's answer never (fully) arrived;
     # in_flight: a stop landed during that message's Canvas call
     progress = {'done': 0, 'failed': 0, 'unconfirmed': 0, 'in_flight': 0}
     try:
@@ -859,11 +860,25 @@ def _inFlightStopNotice(student_name, student_id):
 def _deliveryUnconfirmed(error):
     """Return True when a send error leaves open whether Canvas accepted the message.
 
-    A timeout while waiting for Canvas's answer is such an error: the request went out,
-    and Canvas can accept it before the client gives up. A connect timeout is not: the
-    connection was never made, so nothing was sent.
+    That is so when the request went out and Canvas's answer never fully arrived: a timeout
+    while waiting for it, or a connection dropped along the way. Canvas can accept the
+    message before either happens. A connection that was never made (refused, no network,
+    connect timeout) is not such an error: nothing was sent.
+
+    The error does not always say how far the exchange got: a connection reset or stalled
+    while it was still being set up (the TLS handshake) looks the same as one dropped after
+    the request went out, so it counts as unconfirmed too. That errs toward "check Canvas".
     """
-    return isinstance(error, requests.exceptions.Timeout) and not isinstance(error, requests.exceptions.ConnectTimeout)
+    if isinstance(error, requests.exceptions.ConnectTimeout):
+        return False
+    if isinstance(error, (requests.exceptions.Timeout, requests.exceptions.ChunkedEncodingError)):
+        return True   # no answer in time, or the connection dropped partway through the answer
+    if isinstance(error, requests.exceptions.ConnectionError):
+        # requests wraps the urllib3 error that caused it: MaxRetryError when no connection was made,
+        # ProtocolError when an open connection was dropped, ReadTimeoutError when the answer stalled.
+        cause = error.args[0] if error.args else None
+        return isinstance(cause, (urllib3.exceptions.ProtocolError, urllib3.exceptions.ReadTimeoutError))
+    return False
 
 
 def _unconfirmedSendNotice(student_name, student_id, error):

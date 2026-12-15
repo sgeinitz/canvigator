@@ -7127,6 +7127,102 @@ class TestStoppedSendOutput:
         self._assert_saved_after_write(printed)
 
 
+def _send_error(kind):
+    """Build a send error the way requests does (it wraps the urllib3 error that caused it)."""
+    import requests
+    from http.client import RemoteDisconnected
+    from urllib3.exceptions import MaxRetryError, NewConnectionError, ProtocolError, ReadTimeoutError
+    return {
+        'dropped before any answer': lambda: requests.ConnectionError(
+            ProtocolError('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))),
+        'answer stalled partway': lambda: requests.ConnectionError(ReadTimeoutError(None, None, 'Read timed out.')),
+        'dropped partway through the answer': lambda: requests.exceptions.ChunkedEncodingError(
+            ProtocolError('Response ended prematurely')),
+        'never connected': lambda: requests.ConnectionError(
+            MaxRetryError(None, '/api/v1/conversations', NewConnectionError(None, 'Failed to establish a new connection'))),
+        'connection error of unknown cause': lambda: requests.ConnectionError('something else'),
+        'connection error with no detail': lambda: requests.ConnectionError(),
+    }[kind]()
+
+
+class TestSendErrorClassification:
+    """Which send errors leave open whether Canvas accepted the message ('may have been sent'), and which are failures."""
+
+    MESSAGES = [(11, 'Ann Lee', 'm1', 'missed'), (12, 'Bo Diaz', 'm2', 'missed'), (13, 'Cy Park', 'm3', 'missed')]
+
+    @pytest.mark.parametrize('kind, maybe_sent', [
+        ('dropped before any answer', True),
+        ('answer stalled partway', True),
+        ('dropped partway through the answer', True),
+        ('never connected', False),
+        ('connection error of unknown cause', False),
+        ('connection error with no detail', False),
+    ])
+    def test_dropped_connection_is_maybe_sent_but_one_never_made_is_failed(self, kind, maybe_sent, capsys):
+        """The request went out and the answer never fully arrived -> 'may have been sent'; no connection at all -> 'failed'."""
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.side_effect = _send_error(kind)
+        with patch('builtins.input', side_effect=['y', '', '']):
+            cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')
+        out = capsys.readouterr().out
+        if maybe_sent:
+            assert '0 message(s) sent, 2 skipped, 1 may have been sent (check Canvas).' in out
+            assert 'No answer from Canvas while sending to Ann Lee (id: 11)' in out
+            assert 'failed' not in out
+        else:
+            assert '0 message(s) sent, 2 skipped, 1 failed.' in out
+            assert 'may have been sent' not in out
+
+    @pytest.mark.parametrize('behaviour, error, cause, maybe_sent', [
+        ('takes the request, then drops the connection', 'ConnectionError', 'ProtocolError', True),
+        ('takes the request, then never answers', 'ReadTimeout', 'ReadTimeoutError', True),
+        ('sends the status line, then stalls', 'ConnectionError', 'ReadTimeoutError', True),
+        ('sends part of the answer, then drops the connection', 'ChunkedEncodingError', 'ProtocolError', True),
+        ('refuses the connection', 'ConnectionError', 'MaxRetryError', False),
+    ])
+    def test_classification_matches_what_requests_really_raises(self, behaviour, error, cause, maybe_sent):
+        """A real POST to a local server that misbehaves: requests raises the error named, and it is classified as the name says."""
+        import socket
+        import threading
+        import requests
+        import canvigator_quiz as cq
+        stalls = 'stalls' in behaviour or 'never answers' in behaviour
+        srv = socket.socket()
+        srv.bind(('127.0.0.1', 0))
+        port = srv.getsockname()[1]
+        gave_up = threading.Event()
+        head = b'HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n'
+
+        def serve():
+            conn, _ = srv.accept()
+            conn.recv(65536)   # the request (at least its start) has arrived
+            if behaviour == 'sends the status line, then stalls':
+                conn.sendall(head)
+            elif behaviour == 'sends part of the answer, then drops the connection':
+                conn.sendall(head + b'[{"id": 5')
+            if stalls:
+                gave_up.wait(10)   # no (further) answer until the client has given up
+            conn.close()
+
+        if behaviour != 'refuses the connection':   # a bound socket that never listens refuses, and keeps the port taken
+            srv.listen(1)
+            threading.Thread(target=serve, daemon=True).start()
+        session = requests.Session()
+        session.trust_env = False   # go straight to 127.0.0.1, whatever proxy the environment names
+        try:
+            with pytest.raises(requests.RequestException) as raised:
+                # A stalling server is waited on briefly; the others answer at once, and 5 s only bounds a hang.
+                session.post(f'http://127.0.0.1:{port}/api/v1/conversations', data={'body': 'made-up'}, timeout=0.3 if stalls else 5)
+        finally:
+            gave_up.set()
+            session.close()
+            srv.close()
+        assert type(raised.value).__name__ == error, repr(raised.value)
+        assert type(raised.value.args[0]).__name__ == cause, repr(raised.value)
+        assert cq._deliveryUnconfirmed(raised.value) is maybe_sent
+
+
 class TestStopDuringTheSendSummary:
     """A Ctrl-C while a send's closing summary is written (the sends are over) must not lose the record."""
 

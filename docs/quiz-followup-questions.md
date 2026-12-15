@@ -291,12 +291,14 @@ stop while a message is being sent, that one may reach Canvas without being
 logged; Canvigator names that student so you can check Canvas, and if it
 arrived, skip them on the re-run.
 
-If a send ends with "No answer from Canvas" (the connection timed out while
-waiting for Canvas's reply), the reminder is not counted as failed, because
-Canvas may have accepted it. Canvigator names the student, goes on to the next
-one, and counts the message under "may have been sent (check Canvas)" in the
-closing summary. Check Canvas before reminding that student again; if the
-reminder arrived, re-run without `--send-all` and skip them at their prompt.
+If a send ends with "No answer from Canvas" (the connection timed out or was
+dropped before Canvas's reply arrived), the reminder is not counted as failed,
+because Canvas may have accepted it. Canvigator names the student, goes on to
+the next one, and counts the message under "may have been sent (check Canvas)"
+in the closing summary. Check Canvas before reminding that student again; if
+the reminder arrived, re-run without `--send-all` and skip them at their
+prompt. A connection that was never made (for example, no network) is still
+counted as failed: nothing was sent.
 
 **Before running:** `get-quiz-questions --tag` must have produced
 `*_questions_w_tags_*.csv` for the quiz. The reminder task will not run
@@ -381,13 +383,16 @@ student at their prompt, so they don't get the question twice. Their
 conversation isn't in the manifest, so `assess-replies` won't pick up their
 reply.
 
-If a send ends with "No answer from Canvas" (the connection timed out while
-waiting for Canvas's reply), the question is not counted as failed, because
-Canvas may have accepted it. Canvigator names the student, goes on to the next
-one, and counts the message under "may have been sent (check Canvas)" in the
-closing summary. That student is not in the manifest, so check Canvas before
-re-running; if the question arrived, re-run without `--send-all` and skip them
-at their prompt.
+If a send ends with "No answer from Canvas" (the connection timed out or was
+dropped before Canvas's reply arrived), the question is not counted as failed,
+because Canvas may have accepted it. Canvigator names the student, goes on to
+the next one, and counts the message under "may have been sent (check Canvas)"
+in the closing summary. That student is not in the manifest, so check Canvas
+before re-running; if the question arrived, re-run without `--send-all` and
+skip them at their prompt. As with a stopped send, `assess-replies` won't pick
+up their reply, because their conversation isn't in the manifest. A connection
+that was never made (for example, no network) is still counted as failed:
+nothing was sent.
 
 **Before running:** `get-quiz-questions --tag` and then
 `generate-follow-up-questions` must have been run for the same quiz so both
