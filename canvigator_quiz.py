@@ -798,7 +798,9 @@ def _interactiveSend(canvas, messages, subject_str, header_label, send_all=False
     types ``y`` (case-insensitive) and presses Enter. Any other input,
     including a bare Enter, skips. With ``send_all=True``, the per-student
     prompt is bypassed and every message is sent. Returns the list of
-    messages actually sent as 5-tuples (..., conversation_id).
+    messages actually sent as 5-tuples (..., conversation_id). A send that
+    Canvas gave no answer to (a timeout) is not in the list: no conversation
+    id came back to record.
     """
     if not messages:
         print("No messages to send!")
@@ -813,28 +815,32 @@ def _interactiveSend(canvas, messages, subject_str, header_label, send_all=False
 
     global SEND_STOPPED_EARLY
     sent_messages = []
-    # done: messages sent, skipped or failed; in_flight: a stop landed during that message's Canvas call
-    progress = {'done': 0, 'failed': 0, 'in_flight': 0}
+    # done: messages sent, skipped, failed or unconfirmed; unconfirmed: Canvas gave no answer in time;
+    # in_flight: a stop landed during that message's Canvas call
+    progress = {'done': 0, 'failed': 0, 'unconfirmed': 0, 'in_flight': 0}
     try:
         _sendEach(canvas, messages, subject_str, send_all, sent_messages, progress)
         # The closing summary is inside the try too: a Ctrl-C while it is written comes after
         # the sends, so it has to return them like a stop in the loop does.
         n_sent = len(sent_messages)
-        n_skipped = len(messages) - n_sent - progress['failed']
+        n_skipped = len(messages) - n_sent - progress['failed'] - progress['unconfirmed']
         failed = f", {progress['failed']} failed" if progress['failed'] else ""
-        print(f"\n{n_sent} message(s) sent, {n_skipped} skipped{failed}.")
-        logger.info(f"Interactive send: {n_sent} sent, {n_skipped} skipped{failed}")
+        maybe = f", {progress['unconfirmed']} may have been sent (check Canvas)" if progress['unconfirmed'] else ""
+        print(f"\n{n_sent} message(s) sent, {n_skipped} skipped{failed}{maybe}.")
+        logger.info(f"Interactive send: {n_sent} sent, {n_skipped} skipped{failed}{maybe}")
     except (KeyboardInterrupt, EOFError):
         SEND_STOPPED_EARLY = True
         # Return what was already sent so the caller still records it; otherwise a
         # re-run would message those students again.
         try:
             n_sent = len(sent_messages)
-            counts = [f"{n_sent} sent", f"{progress['done'] - n_sent - progress['failed']} skipped"]
+            n_skipped = progress['done'] - n_sent - progress['failed'] - progress['unconfirmed']
+            maybe_sent = progress['unconfirmed'] + progress['in_flight']
+            counts = [f"{n_sent} sent", f"{n_skipped} skipped"]
             if progress['failed']:
                 counts.append(f"{progress['failed']} failed")
-            if progress['in_flight']:
-                counts.append(f"{progress['in_flight']} may have been sent (check Canvas)")
+            if maybe_sent:
+                counts.append(f"{maybe_sent} may have been sent (check Canvas)")
             counts.append(f"{len(messages) - progress['done'] - progress['in_flight']} not sent")
             saving = " Saving the record of the sent message(s)." if n_sent else ""
             print(f"\n\nStopped early: {', '.join(counts)}.{saving}")
@@ -850,13 +856,30 @@ def _inFlightStopNotice(student_name, student_id):
             "reached Canvas without being recorded: check Canvas before re-running.")
 
 
+def _deliveryUnconfirmed(error):
+    """Return True when a send error leaves open whether Canvas accepted the message.
+
+    A timeout while waiting for Canvas's answer is such an error: the request went out,
+    and Canvas can accept it before the client gives up. A connect timeout is not: the
+    connection was never made, so nothing was sent.
+    """
+    return isinstance(error, requests.exceptions.Timeout) and not isinstance(error, requests.exceptions.ConnectTimeout)
+
+
+def _unconfirmedSendNotice(student_name, student_id, error):
+    """Return the warning printed when Canvas gave no answer to a send, so the message may or may not have gone out."""
+    return (f"  -> No answer from Canvas while sending to {student_name} (id: {student_id}): {error}\n"
+            "     The message may have been sent: check Canvas before sending to this student again.\n")
+
+
 def _sendEach(canvas, messages, subject_str, send_all, sent_messages, progress):
     """Prompt for and send each message, appending sent ones to ``sent_messages`` as it goes.
 
-    ``progress`` counts the messages finished (``done``: sent, skipped or failed), the
-    failed sends (``failed``), and a message whose Canvas call a stop interrupted
-    (``in_flight``: it may have been sent), so a stop can report each apart from the
-    messages never reached.
+    ``progress`` counts the messages finished (``done``: sent, skipped, failed or
+    unconfirmed), the failed sends (``failed``), the sends Canvas gave no answer to
+    (``unconfirmed``: each may have been sent), and a message whose Canvas call a stop
+    interrupted (``in_flight``: it may have been sent), so the summaries can report each
+    apart from the messages never reached.
     """
     for i, (student_id, student_name, message_str, reason) in enumerate(messages, 1):
         print(f"--- Student {i}/{len(messages)} ---")
@@ -881,6 +904,15 @@ def _sendEach(canvas, messages, subject_str, send_all, sent_messages, progress):
                 print(_inFlightStopNotice(student_name, student_id))
                 raise
             except Exception as e:
+                if _deliveryUnconfirmed(e):
+                    # Not a confirmed failure. Count and log before printing, so a stop during the notice
+                    # can't report it as not sent and the log still names the student.
+                    progress['done'] += 1
+                    progress['unconfirmed'] += 1
+                    logger.info(f"create_conversation got no answer for student id={student_id}; "
+                                f"the message may have been sent: {e}")   # INFO: the notice below is the console copy
+                    print(_unconfirmedSendNotice(student_name, student_id, e))
+                    continue
                 print(f"  -> ERROR sending: {e}\n")
                 logger.warning(f"create_conversation failed for student id={student_id}: {e}")
                 progress['done'] += 1

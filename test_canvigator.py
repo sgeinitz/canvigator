@@ -6900,6 +6900,108 @@ class TestStoppedSendOutput:
             cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')
         assert '1 message(s) sent, 1 skipped, 1 failed.' in capsys.readouterr().out
 
+    def test_timed_out_send_is_counted_as_maybe_sent_in_the_normal_summary(self, capsys, caplog):
+        """Timeout for student 1, 'y' for 2, skip 3 -> student 1 is named and counted as 'may have been sent', not failed."""
+        import requests
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.side_effect = [requests.ReadTimeout('Read timed out.'), [SimpleNamespace(id=502)]]
+        with caplog.at_level('INFO'), patch('builtins.input', side_effect=['y', 'y', '']):
+            sent = cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')
+        assert [m[0] for m in sent] == [12]   # no conversation id came back for student 1, so there is nothing to record
+        out = capsys.readouterr().out
+        assert '1 message(s) sent, 1 skipped, 1 may have been sent (check Canvas).' in out
+        assert 'failed' not in out and 'ERROR sending' not in out
+        notice = next(line for line in out.splitlines() if 'Ann Lee (id: 11)' in line and 'To:' not in line)
+        assert 'No answer from Canvas' in notice
+        assert 'may have been sent: check Canvas before sending to this student again' in out
+        logged = [r for r in caplog.records if 'id=11' in r.message and 'may have been sent' in r.message]
+        assert len(logged) == 1 and logged[0].levelname == 'INFO'   # log file only: the printed notice is the console copy
+        assert any('Interactive send: 1 sent, 1 skipped, 1 may have been sent (check Canvas)' in r.message for r in caplog.records)
+        assert cq.SEND_STOPPED_EARLY is False   # a timeout is not a stop: the run goes on to the next student
+
+    def test_stop_during_the_no_answer_notice_still_counts_it_as_maybe_sent(self, caplog):
+        """Timeout for student 1, Ctrl-C while its notice prints: counted as 'may have been sent' (not 'not sent'), and logged."""
+        import builtins
+        import requests
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.side_effect = requests.ReadTimeout('Read timed out.')
+        real_print = builtins.print
+        lines = []
+
+        def print_interrupted_at_notice(*args, **kwargs):
+            text = ' '.join(str(a) for a in args)
+            lines.append(text)
+            if 'No answer from Canvas' in text:
+                raise KeyboardInterrupt()
+            real_print(*args, **kwargs)
+
+        with caplog.at_level('INFO'), patch('builtins.input', return_value='y'), patch('builtins.print', print_interrupted_at_notice):
+            sent = cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')
+        assert sent == []
+        stop = next(t for t in lines if 'Stopped early' in t)
+        assert '0 sent, 0 skipped, 1 may have been sent (check Canvas), 2 not sent.' in stop
+        assert any('id=11' in r.message and 'may have been sent' in r.message for r in caplog.records)
+
+    def test_timed_out_follow_up_is_not_recorded_as_sent(self, tmp_path, capsys):
+        """send-follow-up-question: 11 times out, 12 is sent, 13 skipped -> the manifest lists only 12."""
+        import requests
+        quiz = TestSendTasksKeepRecordsAfterStop()._quiz(tmp_path)
+        quiz._loadQuestionInfo = lambda: {100: {'position': 2, 'keywords': 'water'}}
+        quiz._loadOpenEndedQuestions = lambda: {100: {'question_mode': 'explain', 'open_ended_question': 'Explain it.'}}
+        quiz._classifyStudentsByQuestionResult = lambda qid, df, info: {11: 'missed', 12: 'correct', 13: 'missed'}
+        quiz.canvas.create_conversation.side_effect = [requests.ReadTimeout('Read timed out.'), [SimpleNamespace(id=512)]]
+        with patch('builtins.input', side_effect=['y', 'y', '']):
+            quiz.sendFollowUpQuestions()
+        record = pd.read_csv(next(tmp_path.glob('quiz3_999_followup_sent_*.csv')))
+        assert record['student_id'].tolist() == [12]
+        assert record['conversation_id'].tolist() == [512]
+        assert '1 message(s) sent, 1 skipped, 1 may have been sent (check Canvas).' in capsys.readouterr().out
+
+    def test_timed_out_send_then_stop_counts_it_as_maybe_sent(self, capsys):
+        """Timeout for student 1 (after 'y'), Ctrl-C at student 2 -> '1 may have been sent', not '1 failed'."""
+        import requests
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.side_effect = requests.ReadTimeout('Read timed out.')
+        with patch('builtins.input', side_effect=['y', KeyboardInterrupt()]):
+            cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')
+        out = capsys.readouterr().out
+        assert '0 sent, 0 skipped, 1 may have been sent (check Canvas), 2 not sent.' in out
+        assert 'failed' not in out
+
+    def test_timeout_and_a_stop_during_the_next_send_are_both_maybe_sent(self, capsys):
+        """--send-all: timeout for student 1, Ctrl-C inside student 2's send -> '2 may have been sent', 1 not sent."""
+        import requests
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.side_effect = [requests.ReadTimeout('Read timed out.'), KeyboardInterrupt()]
+        cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr', send_all=True)
+        assert '0 sent, 0 skipped, 2 may have been sent (check Canvas), 1 not sent.' in capsys.readouterr().out
+
+    def test_timeout_and_definite_failure_are_counted_apart(self, capsys):
+        """--send-all: timeout, then an error answer from Canvas, then a send -> one of each in the summary."""
+        import requests
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.side_effect = [requests.ReadTimeout('Read timed out.'), RuntimeError('Canvas said no'),
+                                                  [SimpleNamespace(id=503)]]
+        cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr', send_all=True)
+        assert '1 message(s) sent, 0 skipped, 1 failed, 1 may have been sent (check Canvas).' in capsys.readouterr().out
+
+    def test_connect_timeout_is_a_definite_failure(self, capsys):
+        """A connect timeout never reached Canvas, so nothing was sent: it stays '1 failed'."""
+        import requests
+        import canvigator_quiz as cq
+        canvas = MagicMock()
+        canvas.create_conversation.side_effect = requests.ConnectTimeout('Connection to canvas timed out.')
+        with patch('builtins.input', side_effect=['y', '', '']):
+            cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')
+        out = capsys.readouterr().out
+        assert '0 message(s) sent, 2 skipped, 1 failed.' in out
+        assert 'may have been sent' not in out
+
     @staticmethod
     def _print_log(tmp_path, record_glob):
         """Patch print to log (text, whether a real-send record matching record_glob existed at that moment)."""

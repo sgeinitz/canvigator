@@ -291,6 +291,13 @@ stop while a message is being sent, that one may reach Canvas without being
 logged; Canvigator names that student so you can check Canvas, and if it
 arrived, skip them on the re-run.
 
+If a send ends with "No answer from Canvas" (the connection timed out while
+waiting for Canvas's reply), the reminder is not counted as failed, because
+Canvas may have accepted it. Canvigator names the student, goes on to the next
+one, and counts the message under "may have been sent (check Canvas)" in the
+closing summary. Check Canvas before reminding that student again; if the
+reminder arrived, re-run without `--send-all` and skip them at their prompt.
+
 **Before running:** `get-quiz-questions --tag` must have produced
 `*_questions_w_tags_*.csv` for the quiz. The reminder task will not run
 `get-quiz-questions` automatically — quiz content is static, so you should
@@ -373,6 +380,14 @@ before re-running. If it arrived, re-run without `--send-all` and skip that
 student at their prompt, so they don't get the question twice. Their
 conversation isn't in the manifest, so `assess-replies` won't pick up their
 reply.
+
+If a send ends with "No answer from Canvas" (the connection timed out while
+waiting for Canvas's reply), the question is not counted as failed, because
+Canvas may have accepted it. Canvigator names the student, goes on to the next
+one, and counts the message under "may have been sent (check Canvas)" in the
+closing summary. That student is not in the manifest, so check Canvas before
+re-running; if the question arrived, re-run without `--send-all` and skip them
+at their prompt.
 
 **Before running:** `get-quiz-questions --tag` and then
 `generate-follow-up-questions` must have been run for the same quiz so both
