@@ -94,6 +94,22 @@ def _run_course_task(task, course, canv_config, n_days, cloud_questions):
         cd.prepClassDigest(course, days=n_days, cloud_questions=cloud_questions)
 
 
+def _stop_on_account_error(run, *args, **kwargs):
+    """Run a task; if Ollama refuses the account (rejected key, no credit), report that and exit 1.
+
+    The error says what to check, so its message is shown without the chained traceback. The
+    blank print first ends the spinner line that the task may have left open.
+    """
+    from canvigator_llm import LLMAccountError
+    try:
+        return run(*args, **kwargs)
+    except LLMAccountError as e:
+        print()
+        logger.error(str(e))
+        print("\n*** Stopped: see the error above ***\n")
+        sys.exit(1)
+
+
 def _export_all_quiz_questions(canvas, course, course_choice, canv_config, tag):
     """Run get-quiz-questions for every published quiz: skip a quiz that fails, but stop on an account error."""
     from canvigator_llm import LLMAccountError
@@ -475,10 +491,10 @@ elif task == 'generate-follow-up-questions':
         'questions_w_tags',
         "\nSelect tagged questions CSV (using index in '[ ]'): ",
     )
-    cq.generateOpenEndedQuestions(tagged_csv)
+    _stop_on_account_error(cq.generateOpenEndedQuestions, tagged_csv)
 
 elif task == 'get-quiz-questions' and all_quizzes_flag:
-    _export_all_quiz_questions(canvas, course, course_choice, canv_config, tag)
+    _stop_on_account_error(_export_all_quiz_questions, canvas, course, course_choice, canv_config, tag)
 
 else:
     # All remaining tasks require quiz selection
@@ -500,8 +516,8 @@ else:
             task, quiz, dry_run, choose_model=choose_model_flag, save_transcript=save_transcript_flag,
         )
     else:
-        _run_quiz_task(
-            task, quiz, dry_run, tag, reply_window_days,
+        _stop_on_account_error(
+            _run_quiz_task, task, quiz, dry_run, tag, reply_window_days,
             send_all=send_all, choose_model=choose_model_flag, save_transcript=save_transcript_flag,
         )
 

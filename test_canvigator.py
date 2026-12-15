@@ -7746,6 +7746,7 @@ class TestTaggingFailureReporting:
         """
         import os
         import sys
+        repo = Path(__file__).parent
         wrapper = tmp_path / 'run_cli.py'
         wrapper.write_text(
             "import runpy, sys\n"
@@ -7768,18 +7769,20 @@ class TestTaggingFailureReporting:
             "        print(f'exported {self.title}')\n"
             "cq.CanvigatorQuiz = FakeQuiz\n"
             "sys.argv = ['canvigator.py', 'get-quiz-questions', '--all', '--tag']\n"
-            "runpy.run_path('canvigator.py', run_name='__main__')\n"
+            f"runpy.run_path({str(repo / 'canvigator.py')!r}, run_name='__main__')\n"
         )
         env = {k: os.environ[k] for k in ('PATH', 'HOME', 'PYTHONHOME') if k in os.environ}
-        repo = str(Path(__file__).parent)
-        env.update(CANVAS_URL='https://canvas.invalid', CANVAS_TOKEN='fake', PYTHONPATH=repo)
+        env.update(CANVAS_URL='https://canvas.invalid', CANVAS_TOKEN='fake', PYTHONPATH=str(repo))
+        # Run in tmp_path: the made-up warning and error this logs must not land in the repo's own log file.
         result = subprocess.run([sys.executable, str(wrapper)], capture_output=True, text=True,
-                                cwd=repo, env=env, timeout=30)
+                                cwd=tmp_path, env=env, timeout=30)
         out = result.stdout + result.stderr
         assert 'exported Quiz A' in result.stdout
         if stops:
             assert result.returncode != 0, out
-            assert 'LLMAccountError' in result.stderr
+            assert result.returncode == 1, out
+            assert 'ERROR - Ollama refused the request (HTTP 402)' in result.stderr   # its message, without a traceback
+            assert 'Traceback' not in result.stderr
             assert 'Quiz C' not in result.stdout
             assert '*** Done ***' not in result.stdout
         else:
@@ -8183,6 +8186,75 @@ class TestEmptyCellsAreNotNan:
         result = _loadQuizMisses(tmp_path, date(2026, 4, 1))
         assert len(result) == 1
         assert dict(result[0]['n_missed_per_tag']) == {'loops': 1, 'lists': 1}
+
+
+class TestAccountErrorReporting:
+    """How an Ollama account error (rejected key, no credit) reads to the instructor."""
+
+    def test_hint_does_not_tell_every_user_to_check_the_key(self):
+        """The local grading path has no key, so the hint names OLLAMA_API_KEY only as something for cloud models."""
+        import ollama
+        import canvigator_llm
+        client = MagicMock()
+        client.chat.side_effect = ollama.ResponseError('unauthorized', 401)
+        with pytest.raises(canvigator_llm.LLMAccountError) as exc:
+            canvigator_llm._chat_with_retry(client, model='m', messages=[])
+        message = str(exc.value)
+        assert message.endswith('Check your Ollama account; for a cloud model, also check OLLAMA_API_KEY.')
+        assert 'Check OLLAMA_API_KEY and' not in message
+
+    ACCOUNT_ERROR = "canvigator_llm.LLMAccountError('Ollama refused the request (HTTP 402): Add usage credits.')"
+
+    @pytest.mark.parametrize('argv, error, traceback_expected', [
+        (['generate-follow-up-questions'], ACCOUNT_ERROR, False),
+        (['get-quiz-questions', '--tag'], ACCOUNT_ERROR, False),
+        (['generate-follow-up-questions'], "RuntimeError('some other failure')", True),
+    ])
+    def test_cli_ends_an_account_error_with_its_message_not_a_traceback(self, argv, error, traceback_expected, tmp_path):
+        """Run the real canvigator.py (Canvas and the task faked): an account error prints its message and exits 1."""
+        import os
+        import sys
+        repo = Path(__file__).parent
+        wrapper = tmp_path / 'run_cli.py'
+        wrapper.write_text(
+            "import runpy, sys\n"
+            "from types import SimpleNamespace\n"
+            "from unittest.mock import MagicMock\n"
+            "import canvasapi, canvigator_llm, canvigator_utils as cu, canvigator_course as cc, canvigator_quiz as cq\n"
+            "canvasapi.Canvas = MagicMock()\n"
+            "cu.CanvigatorConfig = MagicMock()\n"
+            "course_choice = MagicMock()\n"
+            "course_choice.get_quizzes.return_value = [SimpleNamespace(title='Quiz A', published=True)]\n"
+            "cu.selectCourse = lambda canvas: course_choice\n"
+            "cu.selectFromList = lambda items, kind: items[0]\n"
+            "cc.CanvigatorCourse = MagicMock()\n"
+            "cu.selectCSVFromList = lambda *a, **k: 'tagged.csv'\n"
+            "def fail(*args, **kwargs):\n"
+            "    sys.stdout.write('\\r  spinner line left open  ')\n"
+            f"    raise {error}\n"
+            "cq.generateOpenEndedQuestions = fail\n"
+            "cq.CanvigatorQuiz = lambda *a, **k: SimpleNamespace(getQuizQuestions=fail)\n"
+            f"sys.argv = ['canvigator.py'] + {argv!r}\n"
+            f"runpy.run_path({str(repo / 'canvigator.py')!r}, run_name='__main__')\n"
+        )
+        env = {k: os.environ[k] for k in ('PATH', 'HOME', 'PYTHONHOME') if k in os.environ}
+        # Unbuffered and into one pipe, so stdout and stderr arrive in the order a terminal would show them.
+        env.update(CANVAS_URL='https://canvas.invalid', CANVAS_TOKEN='fake', PYTHONPATH=str(repo), PYTHONUNBUFFERED='1')
+        # Run in tmp_path, so the log line this writes doesn't land in the repo's own log file.
+        result = subprocess.run([sys.executable, str(wrapper)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                cwd=tmp_path, env=env, timeout=30)
+        out = result.stdout
+        assert result.returncode == 1, out
+        assert '*** Done ***' not in out
+        assert ('Traceback' in out) == traceback_expected
+        if traceback_expected:
+            assert 'RuntimeError: some other failure' in out   # any other error still ends as before
+        else:
+            # The open spinner line is ended first, so the error starts on a line of its own.
+            assert 'spinner line left open  \nERROR - Ollama refused the request (HTTP 402): Add usage credits.\n' in out
+            assert '*** Stopped: see the error above ***' in out
+            log = next(tmp_path.glob('canvigator_*.log')).read_text()
+            assert 'ERROR - Ollama refused the request (HTTP 402): Add usage credits.' in log   # in the log file too
 
 
 # ---------------------------------------------------------------------------

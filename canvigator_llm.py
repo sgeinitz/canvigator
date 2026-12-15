@@ -61,9 +61,10 @@ def _chat_with_retry(client, **chat_kwargs):
             status_code = getattr(e, "status_code", None)
             if status_code in _ACCOUNT_ERROR_STATUSES:
                 detail = getattr(e, "error", None) or str(e)
+                # The local grading path comes through here too, and it uses no key.
                 raise LLMAccountError(
                     f"Ollama refused the request (HTTP {status_code}): {detail}. "
-                    "Check OLLAMA_API_KEY and your Ollama account."
+                    "Check your Ollama account; for a cloud model, also check OLLAMA_API_KEY."
                 ) from e
             transient = status_code is not None and 500 <= status_code < 600
             if not transient or attempt >= _CHAT_MAX_ATTEMPTS:
