@@ -528,6 +528,14 @@ re-running. If it arrived, set `sent_assessment` to `1` on their row in
 also clears one saved in the last 10 minutes, so `--send-all` stays locked
 until a full `--dry-run` has run.
 
+If a send ends with "No answer from Canvas" (the connection timed out or was
+dropped before Canvas's reply arrived), the feedback may have been sent
+although its row stays at `sent_assessment=0`. Canvigator names the student
+and goes on to the next row. Check Canvas before re-running; if the feedback
+arrived, set `sent_assessment` to `1` on their row. Such a send, and a reply
+that a stop interrupted while it was being posted, is counted in the closing
+line ("Sent 2 feedback message(s), 1 may have been sent (check Canvas)").
+
 **Before running:** `assess-replies` must have produced
 `*_followup_assessments.csv`.
 

@@ -881,10 +881,10 @@ def _deliveryUnconfirmed(error):
     return False
 
 
-def _unconfirmedSendNotice(student_name, student_id, error):
+def _unconfirmedSendNotice(student_name, student_id, error, lead="  -> "):
     """Return the warning printed when Canvas gave no answer to a send, so the message may or may not have gone out."""
-    return (f"  -> No answer from Canvas while sending to {student_name} (id: {student_id}): {error}\n"
-            "     The message may have been sent: check Canvas before sending to this student again.\n")
+    return (f"{lead}No answer from Canvas while sending to {student_name} (id: {student_id}): {error}\n"
+            "     The message may have been sent: check Canvas before sending to this student again.")
 
 
 def _sendEach(canvas, messages, subject_str, send_all, sent_messages, progress):
@@ -926,7 +926,7 @@ def _sendEach(canvas, messages, subject_str, send_all, sent_messages, progress):
                     progress['unconfirmed'] += 1
                     logger.info(f"create_conversation got no answer for student id={student_id}; "
                                 f"the message may have been sent: {e}")   # INFO: the notice below is the console copy
-                    print(_unconfirmedSendNotice(student_name, student_id, e))
+                    print(_unconfirmedSendNotice(student_name, student_id, e) + "\n")
                     continue
                 print(f"  -> ERROR sending: {e}\n")
                 logger.warning(f"create_conversation failed for student id={student_id}: {e}")
@@ -2368,7 +2368,7 @@ class CanvigatorQuiz:
             print("--send-all set — sending every feedback without per-student confirmation.")
         else:
             print("For each student, enter 'y' + Enter to send, or just Enter to skip (default).")
-        n_sent, stopped = self._sendAssessmentRows(df, to_send, dry_run, send_all)
+        n_sent, stopped, n_unconfirmed = self._sendAssessmentRows(df, to_send, dry_run, send_all)
 
         if dry_run and stopped:
             # A partial preview must not count as a reviewed dry run, and neither may an earlier full
@@ -2384,27 +2384,31 @@ class CanvigatorQuiz:
 
         df.to_csv(path, index=False, columns=self.ASSESSMENTS_COLUMNS)
         prefix = "\n\nStopped early. " if stopped else "\n"
-        print(f"{prefix}Sent {n_sent} feedback message(s); updated {path.name}.")
-        logger.info(f"Sent {n_sent} follow-up feedback messages; updated {path}")
+        maybe = f", {n_unconfirmed} may have been sent (check Canvas)" if n_unconfirmed else ""
+        print(f"{prefix}Sent {n_sent} feedback message(s){maybe}; updated {path.name}.")
+        logger.info(f"Sent {n_sent} follow-up feedback messages{maybe}; updated {path}")
 
     def _sendAssessmentRows(self, df, to_send, dry_run, send_all):
-        """Send (or preview) each row; return (n_sent, stopped_early).
+        """Send (or preview) each row; return (n_sent, stopped_early, n_unconfirmed).
 
         A Ctrl-C / EOF stops the loop but is not re-raised, so the caller still
         saves the rows already sent (sent_assessment=1) and a re-run doesn't
-        send them again.
+        send them again. ``n_unconfirmed`` counts the replies that may have
+        reached Canvas although their rows stay unsent: Canvas gave no answer,
+        or the stop landed while the reply was being posted.
         """
         global SEND_STOPPED_EARLY
         n_sent = 0
+        progress = {'unconfirmed': 0}
         try:
             for idx, convo_id, row in to_send:
-                if self._sendOneAssessment(df, idx, convo_id, row, dry_run, send_all=send_all):
+                if self._sendOneAssessment(df, idx, convo_id, row, dry_run, send_all=send_all, progress=progress):
                     n_sent += 1
         except (KeyboardInterrupt, EOFError):
             SEND_STOPPED_EARLY = True
             logger.warning(f"send-follow-up-assessments {'preview ' if dry_run else ''}interrupted after {n_sent} sent")
-            return n_sent, True
-        return n_sent, False
+            return n_sent, True, progress['unconfirmed']
+        return n_sent, False, progress['unconfirmed']
 
     def _saveAssessmentsDryRunManifest(self, to_send):
         """Write a *_assessments_sent_dryrun_YYYYMMDD.csv listing rows that would be sent.
@@ -2463,15 +2467,19 @@ class CanvigatorQuiz:
             to_send.append((idx, int(convo_id), row))
         return to_send
 
-    def _sendOneAssessment(self, df, idx, convo_id, row, dry_run, send_all=False):
+    def _sendOneAssessment(self, df, idx, convo_id, row, dry_run, send_all=False, progress=None):
         """Send (or preview) feedback for a single assessment row.
 
         Updates ``df`` in place on a successful real send and returns True;
         returns False on dry-run, skip, or send failure. Real sends normally
         require per-message [y/N] confirmation — default (bare Enter or
         anything other than ``y``) is SKIP. ``send_all=True`` bypasses the
-        per-message prompt.
+        per-message prompt. A reply that may have reached Canvas without being
+        recorded (no answer from Canvas, or a stop while it was being posted)
+        also returns False or re-raises, and is counted in
+        ``progress['unconfirmed']``.
         """
+        progress = progress if progress is not None else {'unconfirmed': 0}
         student_name = row.get('student_name', '?')
         feedback = str(row['feedback']).strip()
         result = row.get('result', '')
@@ -2489,14 +2497,26 @@ class CanvigatorQuiz:
         if choice != 'y':
             print(f"     Skipped {student_name}.")
             return False
+        posting = False   # True once the conversation is fetched and the reply itself is on its way
         try:
             convo = self.canvas.get_conversation(convo_id, auto_mark_as_read=False)
+            posting = True
             convo.add_message(message_body)
         except KeyboardInterrupt:
-            # The feedback may have reached Canvas without sent_assessment being set.
-            print(_inFlightStopNotice(student_name, row.get('student_id', '?')))
-            raise
+            if posting:
+                # The feedback may have reached Canvas without sent_assessment being set.
+                progress['unconfirmed'] += 1
+                print(_inFlightStopNotice(student_name, row.get('student_id', '?')))
+            raise   # a stop while the conversation was still being fetched posted nothing: no count, no notice
         except Exception as e:
+            if posting and _deliveryUnconfirmed(e):
+                # Not a confirmed failure: Canvas may have taken the reply, and the row stays unsent.
+                # Count and log before printing, so a stop during the notice can't lose either.
+                progress['unconfirmed'] += 1
+                logger.info(f"add_message({convo_id}) got no answer for {student_name}; "
+                            f"the feedback may have been sent: {e}")   # INFO: the notice below is the console copy
+                print(_unconfirmedSendNotice(student_name, row.get('student_id', '?'), e, lead="     "))
+                return False
             logger.warning(f"add_message({convo_id}) failed for {student_name}: {e}")
             print(f"     ERROR: {e}")
             return False

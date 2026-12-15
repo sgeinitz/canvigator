@@ -6984,7 +6984,7 @@ class TestStoppedSendOutput:
         assert 'failed' not in out and 'ERROR sending' not in out
         notice = next(line for line in out.splitlines() if 'Ann Lee (id: 11)' in line and 'To:' not in line)
         assert 'No answer from Canvas' in notice
-        assert 'may have been sent: check Canvas before sending to this student again' in out
+        assert 'may have been sent: check Canvas before sending to this student again.\n\n--- Student 2/3 ---' in out
         logged = [r for r in caplog.records if 'id=11' in r.message and 'may have been sent' in r.message]
         assert len(logged) == 1 and logged[0].levelname == 'INFO'   # log file only: the printed notice is the console copy
         assert any('Interactive send: 1 sent, 1 skipped, 1 may have been sent (check Canvas)' in r.message for r in caplog.records)
@@ -7326,6 +7326,125 @@ class TestStopDuringTheSendSummary:
             self._run(lambda: sent.extend(cq._interactiveSend(canvas, self.MESSAGES, 'subj', 'hdr')))
         assert [m[:2] + m[4:] for m in sent] == [(11, 'Ann Lee', 501)]
         assert cq.SEND_STOPPED_EARLY is True
+
+
+class TestFeedbackSendWithoutAnAnswer:
+    """send-follow-up-assessments: a reply Canvas gave no answer to may have been sent; it is not a plain error."""
+
+    @staticmethod
+    def _quiz(tmp_path):
+        """Three unsent feedback rows for S0, S1, S2 (ids 11-13)."""
+        quiz = _bare_quiz(tmp_path)
+        cols = quiz.ASSESSMENTS_COLUMNS
+        rows = [{c: '' for c in cols} for _ in range(3)]
+        for i, r in enumerate(rows):
+            r.update(student_id=11 + i, student_name=f'S{i}', question_id=100, result='pass',
+                     feedback=f'Nice work {i}', sent_assessment=0)
+        pd.DataFrame(rows, columns=cols).to_csv(quiz._assessmentsPath(), index=False)
+        quiz._buildConversationLookup = lambda: {}
+        quiz._collectAssessmentsToSend = lambda df, lookup: [(i, 511 + i, df.iloc[i]) for i in range(3)]
+        return quiz
+
+    @pytest.mark.parametrize('kind', ['timeout', 'dropped before any answer'])
+    def test_unanswered_reply_is_named_and_counted_as_maybe_sent(self, kind, tmp_path, capsys, caplog):
+        """S1's reply gets no answer -> named, 'check Canvas', counted in the closing line; the row stays unsent; the run goes on."""
+        import requests
+        import canvigator_quiz as cq
+        quiz = self._quiz(tmp_path)
+        error = requests.ReadTimeout('Read timed out.') if kind == 'timeout' else _send_error(kind)
+        quiz.canvas.get_conversation.return_value.add_message.side_effect = [None, error, None]
+        with caplog.at_level('INFO'), patch('builtins.input', return_value='y'):
+            quiz.sendFollowUpAssessments()
+        assert pd.read_csv(quiz._assessmentsPath())['sent_assessment'].tolist() == [1, 0, 1]
+        out = capsys.readouterr().out
+        # Indented like the other lines of a feedback preview, not as a new '  -> student' header.
+        assert '\n     No answer from Canvas while sending to S1 (id: 12)' in out
+        assert '-> No answer' not in out
+        assert 'may have been sent: check Canvas before sending to this student again' in out
+        assert 'Sent 2 feedback message(s), 1 may have been sent (check Canvas); updated' in out
+        assert 'ERROR' not in out
+        logged = [r for r in caplog.records if 'S1' in r.message and 'may have been sent' in r.message]
+        assert len(logged) == 1 and logged[0].levelname == 'INFO'   # log file only: the printed notice is the console copy
+        assert any('Sent 2 follow-up feedback messages, 1 may have been sent (check Canvas)' in r.message for r in caplog.records)
+        assert cq.SEND_STOPPED_EARLY is False
+
+    def test_timeout_while_fetching_the_conversation_is_a_plain_error(self, tmp_path, capsys):
+        """The timeout hits get_conversation, before anything is posted -> nothing was sent: 'ERROR', no 'may have been sent'."""
+        import requests
+        quiz = self._quiz(tmp_path)
+        quiz.canvas.get_conversation.side_effect = requests.ReadTimeout('Read timed out.')
+        with patch('builtins.input', return_value='y'):
+            quiz.sendFollowUpAssessments()
+        assert pd.read_csv(quiz._assessmentsPath())['sent_assessment'].tolist() == [0, 0, 0]
+        out = capsys.readouterr().out
+        assert out.count('ERROR: Read timed out.') == 3
+        assert 'may have been sent' not in out
+        assert 'Sent 0 feedback message(s); updated' in out
+        quiz.canvas.get_conversation.return_value.add_message.assert_not_called()
+
+    def test_definite_failure_is_still_a_plain_error(self, tmp_path, capsys):
+        """Canvas answers with an error for S1 -> 'ERROR', not counted as maybe sent."""
+        quiz = self._quiz(tmp_path)
+        quiz.canvas.get_conversation.return_value.add_message.side_effect = [None, RuntimeError('Canvas said no'), None]
+        with patch('builtins.input', return_value='y'):
+            quiz.sendFollowUpAssessments()
+        out = capsys.readouterr().out
+        assert 'ERROR: Canvas said no' in out
+        assert 'may have been sent' not in out
+        assert 'Sent 2 feedback message(s); updated' in out
+
+    def test_unanswered_reply_then_stop_is_counted_in_the_stopped_line(self, tmp_path, capsys):
+        """S0's reply gets no answer, Ctrl-C at S1's prompt -> 'Stopped early. Sent 0 ..., 1 may have been sent'."""
+        import requests
+        quiz = self._quiz(tmp_path)
+        quiz.canvas.get_conversation.return_value.add_message.side_effect = requests.ReadTimeout('Read timed out.')
+        with patch('builtins.input', side_effect=['y', KeyboardInterrupt()]):
+            quiz.sendFollowUpAssessments()
+        out = capsys.readouterr().out
+        assert 'Stopped early. Sent 0 feedback message(s), 1 may have been sent (check Canvas); updated' in out
+
+    def test_stop_while_the_reply_is_posted_is_counted_as_maybe_sent_too(self, tmp_path, capsys):
+        """Ctrl-C inside S1's add_message: named (as before) and now also counted in the stopped line."""
+        quiz = self._quiz(tmp_path)
+        quiz.canvas.get_conversation.return_value.add_message.side_effect = [None, KeyboardInterrupt()]
+        with patch('builtins.input', return_value='y'):
+            quiz.sendFollowUpAssessments()
+        out = capsys.readouterr().out
+        assert 'Stopped while sending to S1 (id: 12)' in out
+        assert 'Stopped early. Sent 1 feedback message(s), 1 may have been sent (check Canvas); updated' in out
+
+    def test_stop_while_the_conversation_is_fetched_gets_no_notice_and_no_count(self, tmp_path, capsys):
+        """Ctrl-C inside S1's get_conversation, before anything is posted: no 'may have reached Canvas' notice, nothing counted."""
+        quiz = self._quiz(tmp_path)
+        quiz.canvas.get_conversation.side_effect = [MagicMock(), KeyboardInterrupt()]
+        with patch('builtins.input', return_value='y'):
+            quiz.sendFollowUpAssessments()
+        assert pd.read_csv(quiz._assessmentsPath())['sent_assessment'].tolist() == [1, 0, 0]
+        out = capsys.readouterr().out
+        assert 'Stopped early. Sent 1 feedback message(s); updated' in out
+        assert 'may have been sent (check Canvas)' not in out
+        assert 'Stopped while sending' not in out and 'may have reached Canvas' not in out
+
+    def test_stop_during_the_no_answer_notice_still_counts_and_logs_it(self, tmp_path, caplog):
+        """S0's reply gets no answer, Ctrl-C while its notice prints -> still '1 may have been sent' in the stopped line, and logged."""
+        import builtins
+        import requests
+        quiz = self._quiz(tmp_path)
+        quiz.canvas.get_conversation.return_value.add_message.side_effect = requests.ReadTimeout('Read timed out.')
+        real_print = builtins.print
+        lines = []
+
+        def print_interrupted_at_notice(*args, **kwargs):
+            text = ' '.join(str(a) for a in args)
+            lines.append(text)
+            if 'No answer from Canvas' in text:
+                raise KeyboardInterrupt()
+            real_print(*args, **kwargs)
+
+        with caplog.at_level('INFO'), patch('builtins.input', return_value='y'), patch('builtins.print', print_interrupted_at_notice):
+            quiz.sendFollowUpAssessments()
+        assert any('Stopped early. Sent 0 feedback message(s), 1 may have been sent (check Canvas); updated' in t for t in lines)
+        assert any('S0' in r.message and 'may have been sent' in r.message for r in caplog.records)   # logged before the notice
 
 
 # ---------------------------------------------------------------------------
