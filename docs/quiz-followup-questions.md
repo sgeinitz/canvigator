@@ -171,10 +171,10 @@ each other. By default this uses the cloud-hosted text model
 to be set — see [Ollama setup](installation.md#ollama-setup-optional). The
 model can be overridden via `OLLAMA_TEXT_MODEL`.
 
-If tagging fails for some questions, the run ends with a warning naming them
-(e.g. "Q2"), and their `keywords` are empty. A rejected key or an account without
-credit stops the run at once, and no tagged file is saved when every question
-fails.
+If tagging fails for some questions, Canvigator logs a warning naming them
+(e.g. "Q2") and saves the file with their `keywords` empty. A rejected key or an
+account without credit stops the run at once, and no tagged file is saved when
+every question fails.
 
 Pass `--all` to skip the interactive quiz prompt and export every quiz in the
 selected course — one CSV per quiz, using each quiz's own filename prefix.
@@ -240,11 +240,13 @@ on exactly one row per question group** before running
 `*_questions_w_tags_*.csv` for the same quiz. Requires `OLLAMA_API_KEY` to be
 set — see [Ollama setup](installation.md#ollama-setup-optional).
 
-If a model call for one candidate fails, that candidate's rubric or example
-answers are left empty, and the run ends with a warning naming those candidates
-(e.g. "Q2 candidate 1") so you can choose another one or fill them in. A rejected
-key or an account without credit stops the run at once, and no file is saved when
-every question fails.
+If a model call for one candidate fails, that candidate's rubric, assessment
+guide or example answers are left empty, and Canvigator logs a warning naming
+those candidates (e.g. "Q2 candidate 1") so you can choose another one or fill
+them in. If no candidates come back for some questions, it logs a warning naming
+those questions (e.g. "1 of 3 questions got no candidates (Q2)") and leaves their
+rows empty; re-run to retry. A rejected key or an account without credit stops
+the run at once, and no file is saved when every question fails.
 
 | | Files |
 |---|---|
@@ -279,13 +281,24 @@ When not in `--dry-run` mode, the instructor is prompted for each student
 with a full message preview and a `[y/N]` choice (default: skip), so
 every send is reviewed before going to Canvas.
 
-Stopping partway (Ctrl-C, or Ctrl-D at a prompt) is safe: the reminders
+Stopping partway (Ctrl-C, or Ctrl-D at a `[y/N]` prompt) is safe: the reminders
 already sent are still written to the `*_reminder_sent_*.csv` log, Canvigator
 prints "Stopped early", and it exits with code 130 instead of 0. A re-run does
-not skip students who were already reminded, so check the log first. If you
+not skip students who were already reminded, so check the log first; a re-run
+with `--send-all` messages every one of them again, so re-run without it and
+skip those students at their prompts. If you
 stop while a message is being sent, that one may reach Canvas without being
 logged; Canvigator names that student so you can check Canvas, and if it
 arrived, skip them on the re-run.
+
+If a send ends with "No answer from Canvas" (the connection timed out or was
+dropped before Canvas's reply arrived), the reminder is not counted as failed,
+because Canvas may have accepted it. Canvigator names the student, goes on to
+the next one, and counts the message under "may have been sent (check Canvas)"
+in the closing summary. Check Canvas before reminding that student again; if
+the reminder arrived, re-run without `--send-all` and skip them at their
+prompt. A connection that was never made (for example, no network) is still
+counted as failed: nothing was sent.
 
 **Before running:** `get-quiz-questions --tag` must have produced
 `*_questions_w_tags_*.csv` for the quiz. The reminder task will not run
@@ -360,7 +373,7 @@ messages the instructor approves are sent and recorded in the manifest.
 Submissions are auto-refreshed via `getAllSubmissionsAndEvents()` on every
 run so the recipient list reflects the latest attempts.
 
-Stopping partway (Ctrl-C, or Ctrl-D at a prompt) is safe: the students already
+Stopping partway (Ctrl-C, or Ctrl-D at a `[y/N]` prompt) is safe: the students already
 messaged are recorded in the manifest, so running the task again won't message
 them twice. Canvigator prints "Stopped early" and exits with code 130 instead
 of 0. If you stop while a message is being sent, that one may reach Canvas
@@ -369,6 +382,17 @@ before re-running. If it arrived, re-run without `--send-all` and skip that
 student at their prompt, so they don't get the question twice. Their
 conversation isn't in the manifest, so `assess-replies` won't pick up their
 reply.
+
+If a send ends with "No answer from Canvas" (the connection timed out or was
+dropped before Canvas's reply arrived), the question is not counted as failed,
+because Canvas may have accepted it. Canvigator names the student, goes on to
+the next one, and counts the message under "may have been sent (check Canvas)"
+in the closing summary. That student is not in the manifest, so check Canvas
+before re-running; if the question arrived, re-run without `--send-all` and
+skip them at their prompt. As with a stopped send, `assess-replies` won't pick
+up their reply, because their conversation isn't in the manifest. A connection
+that was never made (for example, no network) is still counted as failed:
+nothing was sent.
 
 **Before running:** `get-quiz-questions --tag` and then
 `generate-follow-up-questions` must have been run for the same quiz so both
@@ -494,7 +518,7 @@ The expected workflow is to **edit the `feedback` column** between
 `assess-replies` and `send-follow-up-assessments` for any rows where the LLM
 assessment needs correction; the curated text is what the student sees.
 
-Stopping partway (Ctrl-C, or Ctrl-D at a prompt) is safe: rows already sent
+Stopping partway (Ctrl-C, or Ctrl-D at a `[y/N]` prompt) is safe: rows already sent
 are saved with `sent_assessment=1`, so running the task again won't send them
 twice. Canvigator prints "Stopped early" and exits with code 130 instead of 0.
 If you stop while a message is being sent, that one may reach Canvas without
@@ -503,6 +527,14 @@ re-running. If it arrived, set `sent_assessment` to `1` on their row in
 `*_followup_assessments.csv` so the re-run doesn't send it again. A stopped `--dry-run` preview saves no dry-run record and
 also clears one saved in the last 10 minutes, so `--send-all` stays locked
 until a full `--dry-run` has run.
+
+If a send ends with "No answer from Canvas" (the connection timed out or was
+dropped before Canvas's reply arrived), the feedback may have been sent
+although its row stays at `sent_assessment=0`. Canvigator names the student
+and goes on to the next row. Check Canvas before re-running; if the feedback
+arrived, set `sent_assessment` to `1` on their row. Such a send, and a reply
+that a stop interrupted while it was being posted, is counted in the closing
+line ("Sent 2 feedback message(s), 1 may have been sent (check Canvas)").
 
 **Before running:** `assess-replies` must have produced
 `*_followup_assessments.csv`.

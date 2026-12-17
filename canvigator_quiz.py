@@ -4,6 +4,7 @@ import logging
 import csv
 import glob
 import requests
+import urllib3
 import math
 import numpy as np
 import pandas as pd
@@ -625,11 +626,12 @@ def _collect_timing_and_blurs(student_events, timing_by_q, blurs_by_q):
 
 
 def _warnMissingRubricsOrExemplars(results):
-    """Log one warning naming candidates whose rubric or example answers came back empty.
+    """Log one warning naming candidates whose rubric, assessment guide or example answers came back empty.
 
-    A single failed or unparseable model call leaves that candidate's rubric_json or
-    exemplar columns empty while the rest of the run succeeds; the grader then has less
-    to go on for that question, so the instructor should know before choosing it.
+    A single failed or unparseable model call leaves that candidate's rubric_json,
+    assessment_guide or exemplar columns empty while the rest of the run succeeds; the
+    grader then has less to go on for that question, so the instructor should know
+    before choosing it.
     """
     missing = []
     n_candidates = 0
@@ -644,11 +646,12 @@ def _warnMissingRubricsOrExemplars(results):
         except (TypeError, ValueError):
             rubric = {}
         no_rubric = not rubric.get('canonical_answer') and not rubric.get('pass_criteria')
-        if no_rubric or not r['exemplar_pass'] or not r['exemplar_fail']:
+        if no_rubric or not r.get('assessment_guide') or not r['exemplar_pass'] or not r['exemplar_fail']:
             missing.append(f"Q{r['position']} candidate {seen[r['position']]}")
     if missing:
         logger.warning(
-            f"{len(missing)} of {n_candidates} candidates are missing a rubric or example answers "
+            f"{len(missing)} of {n_candidates} candidates {'is' if len(missing) == 1 else 'are'} missing a rubric, "
+            f"assessment guide or example answers "
             f"({', '.join(missing)}). Choose another candidate for those questions, re-run, or fill them in by hand."
         )
 
@@ -770,9 +773,13 @@ def _quizNameFromTitle(title):
     return name.replace("/", "-")
 
 
-# Set when an interactive send was stopped early (Ctrl-C / EOF); canvigator.py then
-# exits non-zero instead of printing "Done".
+# Set when an interactive send or confirmation was stopped early (Ctrl-C / EOF);
+# canvigator.py then exits non-zero instead of printing "Done".
 SEND_STOPPED_EARLY = False
+
+# Set when the instructor answered no at a confirmation (e.g. award-bonus); canvigator.py
+# then prints "Cancelled" instead of "Done" (exit 0: a deliberate no is a normal outcome).
+TASK_CANCELLED = False
 
 
 def _bonusCommentText(p_bonus, r_bonus, bonus_val):
@@ -792,7 +799,9 @@ def _interactiveSend(canvas, messages, subject_str, header_label, send_all=False
     types ``y`` (case-insensitive) and presses Enter. Any other input,
     including a bare Enter, skips. With ``send_all=True``, the per-student
     prompt is bypassed and every message is sent. Returns the list of
-    messages actually sent as 5-tuples (..., conversation_id).
+    messages actually sent as 5-tuples (..., conversation_id). A send that
+    Canvas gave no answer to (a timeout or a dropped connection) is not in
+    the list: no conversation id came back to record.
     """
     if not messages:
         print("No messages to send!")
@@ -807,19 +816,38 @@ def _interactiveSend(canvas, messages, subject_str, header_label, send_all=False
 
     global SEND_STOPPED_EARLY
     sent_messages = []
+    # done: messages sent, skipped, failed or unconfirmed; unconfirmed: Canvas's answer never (fully) arrived;
+    # in_flight: a stop landed during that message's Canvas call
+    progress = {'done': 0, 'failed': 0, 'unconfirmed': 0, 'in_flight': 0}
     try:
-        _sendEach(canvas, messages, subject_str, send_all, sent_messages)
+        _sendEach(canvas, messages, subject_str, send_all, sent_messages, progress)
+        # The closing summary is inside the try too: a Ctrl-C while it is written comes after
+        # the sends, so it has to return them like a stop in the loop does.
+        n_sent = len(sent_messages)
+        n_skipped = len(messages) - n_sent - progress['failed'] - progress['unconfirmed']
+        failed = f", {progress['failed']} failed" if progress['failed'] else ""
+        maybe = f", {progress['unconfirmed']} may have been sent (check Canvas)" if progress['unconfirmed'] else ""
+        print(f"\n{n_sent} message(s) sent, {n_skipped} skipped{failed}{maybe}.")
+        logger.info(f"Interactive send: {n_sent} sent, {n_skipped} skipped{failed}{maybe}")
     except (KeyboardInterrupt, EOFError):
         SEND_STOPPED_EARLY = True
         # Return what was already sent so the caller still records it; otherwise a
         # re-run would message those students again.
-        print(f"\n\nStopped early: {len(sent_messages)} message(s) were sent and will be recorded.")
-        logger.warning(f"Interactive send interrupted after {len(sent_messages)} sent")
-
-    n_sent = len(sent_messages)
-    n_skipped = len(messages) - n_sent
-    print(f"\n{n_sent} message(s) sent, {n_skipped} skipped.")
-    logger.info(f"Interactive send: {n_sent} sent, {n_skipped} skipped")
+        try:
+            n_sent = len(sent_messages)
+            n_skipped = progress['done'] - n_sent - progress['failed'] - progress['unconfirmed']
+            maybe_sent = progress['unconfirmed'] + progress['in_flight']
+            counts = [f"{n_sent} sent", f"{n_skipped} skipped"]
+            if progress['failed']:
+                counts.append(f"{progress['failed']} failed")
+            if maybe_sent:
+                counts.append(f"{maybe_sent} may have been sent (check Canvas)")
+            counts.append(f"{len(messages) - progress['done'] - progress['in_flight']} not sent")
+            saving = " Saving the record of the sent message(s)." if n_sent else ""
+            print(f"\n\nStopped early: {', '.join(counts)}.{saving}")
+            logger.info(f"Interactive send interrupted: {', '.join(counts)}")   # the line above is the console copy
+        except KeyboardInterrupt:
+            pass   # a second Ctrl-C, while the stop summary is written: what was sent is still returned
     return sent_messages
 
 
@@ -829,8 +857,45 @@ def _inFlightStopNotice(student_name, student_id):
             "reached Canvas without being recorded: check Canvas before re-running.")
 
 
-def _sendEach(canvas, messages, subject_str, send_all, sent_messages):
-    """Prompt for and send each message, appending sent ones to ``sent_messages`` as it goes."""
+def _deliveryUnconfirmed(error):
+    """Return True when a send error leaves open whether Canvas accepted the message.
+
+    That is so when the request went out and Canvas's answer never fully arrived: a timeout
+    while waiting for it, or a connection dropped along the way. Canvas can accept the
+    message before either happens. A connection that was never made (refused, no network,
+    connect timeout) is not such an error: nothing was sent.
+
+    The error does not always say how far the exchange got: a connection reset or stalled
+    while it was still being set up (the TLS handshake) looks the same as one dropped after
+    the request went out, so it counts as unconfirmed too. That errs toward "check Canvas".
+    """
+    if isinstance(error, requests.exceptions.ConnectTimeout):
+        return False
+    if isinstance(error, (requests.exceptions.Timeout, requests.exceptions.ChunkedEncodingError)):
+        return True   # no answer in time, or the connection dropped partway through the answer
+    if isinstance(error, requests.exceptions.ConnectionError):
+        # requests wraps the urllib3 error that caused it: MaxRetryError when no connection was made,
+        # ProtocolError when an open connection was dropped, ReadTimeoutError when the answer stalled.
+        cause = error.args[0] if error.args else None
+        return isinstance(cause, (urllib3.exceptions.ProtocolError, urllib3.exceptions.ReadTimeoutError))
+    return False
+
+
+def _unconfirmedSendNotice(student_name, student_id, error, lead="  -> "):
+    """Return the warning printed when Canvas gave no answer to a send, so the message may or may not have gone out."""
+    return (f"{lead}No answer from Canvas while sending to {student_name} (id: {student_id}): {error}\n"
+            "     The message may have been sent: check Canvas before sending to this student again.")
+
+
+def _sendEach(canvas, messages, subject_str, send_all, sent_messages, progress):
+    """Prompt for and send each message, appending sent ones to ``sent_messages`` as it goes.
+
+    ``progress`` counts the messages finished (``done``: sent, skipped, failed or
+    unconfirmed), the failed sends (``failed``), the sends Canvas gave no answer to
+    (``unconfirmed``: each may have been sent), and a message whose Canvas call a stop
+    interrupted (``in_flight``: it may have been sent), so the summaries can report each
+    apart from the messages never reached.
+    """
     for i, (student_id, student_name, message_str, reason) in enumerate(messages, 1):
         print(f"--- Student {i}/{len(messages)} ---")
         print(f"  To: {student_name} (id: {student_id}, {reason})")
@@ -850,16 +915,31 @@ def _sendEach(canvas, messages, subject_str, send_all, sent_messages):
                 )
             except KeyboardInterrupt:
                 # The message may have reached Canvas without being recorded.
+                progress['in_flight'] = 1
                 print(_inFlightStopNotice(student_name, student_id))
                 raise
             except Exception as e:
+                if _deliveryUnconfirmed(e):
+                    # Not a confirmed failure. Count and log before printing, so a stop during the notice
+                    # can't report it as not sent and the log still names the student.
+                    progress['done'] += 1
+                    progress['unconfirmed'] += 1
+                    logger.info(f"create_conversation got no answer for student id={student_id}; "
+                                f"the message may have been sent: {e}")   # INFO: the notice below is the console copy
+                    print(_unconfirmedSendNotice(student_name, student_id, e) + "\n")
+                    continue
                 print(f"  -> ERROR sending: {e}\n")
                 logger.warning(f"create_conversation failed for student id={student_id}: {e}")
+                progress['done'] += 1
+                progress['failed'] += 1
                 continue
             convo_id = convos[0].id if convos else None
-            print(f"  -> Sent! (conversation_id={convo_id})\n")
+            # Record and count before printing, so a stop during the print can't lose a delivered message.
             sent_messages.append((student_id, student_name, message_str, reason, convo_id))
+            progress['done'] += 1
+            print(f"  -> Sent! (conversation_id={convo_id})\n")
         else:
+            progress['done'] += 1
             print("  -> Skipped.\n")
 
 
@@ -2288,7 +2368,7 @@ class CanvigatorQuiz:
             print("--send-all set — sending every feedback without per-student confirmation.")
         else:
             print("For each student, enter 'y' + Enter to send, or just Enter to skip (default).")
-        n_sent, stopped = self._sendAssessmentRows(df, to_send, dry_run, send_all)
+        n_sent, stopped, n_unconfirmed = self._sendAssessmentRows(df, to_send, dry_run, send_all)
 
         if dry_run and stopped:
             # A partial preview must not count as a reviewed dry run, and neither may an earlier full
@@ -2304,27 +2384,31 @@ class CanvigatorQuiz:
 
         df.to_csv(path, index=False, columns=self.ASSESSMENTS_COLUMNS)
         prefix = "\n\nStopped early. " if stopped else "\n"
-        print(f"{prefix}Sent {n_sent} feedback message(s); updated {path.name}.")
-        logger.info(f"Sent {n_sent} follow-up feedback messages; updated {path}")
+        maybe = f", {n_unconfirmed} may have been sent (check Canvas)" if n_unconfirmed else ""
+        print(f"{prefix}Sent {n_sent} feedback message(s){maybe}; updated {path.name}.")
+        logger.info(f"Sent {n_sent} follow-up feedback messages{maybe}; updated {path}")
 
     def _sendAssessmentRows(self, df, to_send, dry_run, send_all):
-        """Send (or preview) each row; return (n_sent, stopped_early).
+        """Send (or preview) each row; return (n_sent, stopped_early, n_unconfirmed).
 
         A Ctrl-C / EOF stops the loop but is not re-raised, so the caller still
         saves the rows already sent (sent_assessment=1) and a re-run doesn't
-        send them again.
+        send them again. ``n_unconfirmed`` counts the replies that may have
+        reached Canvas although their rows stay unsent: Canvas gave no answer,
+        or the stop landed while the reply was being posted.
         """
         global SEND_STOPPED_EARLY
         n_sent = 0
+        progress = {'unconfirmed': 0}
         try:
             for idx, convo_id, row in to_send:
-                if self._sendOneAssessment(df, idx, convo_id, row, dry_run, send_all=send_all):
+                if self._sendOneAssessment(df, idx, convo_id, row, dry_run, send_all=send_all, progress=progress):
                     n_sent += 1
         except (KeyboardInterrupt, EOFError):
             SEND_STOPPED_EARLY = True
             logger.warning(f"send-follow-up-assessments {'preview ' if dry_run else ''}interrupted after {n_sent} sent")
-            return n_sent, True
-        return n_sent, False
+            return n_sent, True, progress['unconfirmed']
+        return n_sent, False, progress['unconfirmed']
 
     def _saveAssessmentsDryRunManifest(self, to_send):
         """Write a *_assessments_sent_dryrun_YYYYMMDD.csv listing rows that would be sent.
@@ -2383,15 +2467,19 @@ class CanvigatorQuiz:
             to_send.append((idx, int(convo_id), row))
         return to_send
 
-    def _sendOneAssessment(self, df, idx, convo_id, row, dry_run, send_all=False):
+    def _sendOneAssessment(self, df, idx, convo_id, row, dry_run, send_all=False, progress=None):
         """Send (or preview) feedback for a single assessment row.
 
         Updates ``df`` in place on a successful real send and returns True;
         returns False on dry-run, skip, or send failure. Real sends normally
         require per-message [y/N] confirmation — default (bare Enter or
         anything other than ``y``) is SKIP. ``send_all=True`` bypasses the
-        per-message prompt.
+        per-message prompt. A reply that may have reached Canvas without being
+        recorded (no answer from Canvas, or a stop while it was being posted)
+        also returns False or re-raises, and is counted in
+        ``progress['unconfirmed']``.
         """
+        progress = progress if progress is not None else {'unconfirmed': 0}
         student_name = row.get('student_name', '?')
         feedback = str(row['feedback']).strip()
         result = row.get('result', '')
@@ -2409,14 +2497,26 @@ class CanvigatorQuiz:
         if choice != 'y':
             print(f"     Skipped {student_name}.")
             return False
+        posting = False   # True once the conversation is fetched and the reply itself is on its way
         try:
             convo = self.canvas.get_conversation(convo_id, auto_mark_as_read=False)
+            posting = True
             convo.add_message(message_body)
         except KeyboardInterrupt:
-            # The feedback may have reached Canvas without sent_assessment being set.
-            print(_inFlightStopNotice(student_name, row.get('student_id', '?')))
-            raise
+            if posting:
+                # The feedback may have reached Canvas without sent_assessment being set.
+                progress['unconfirmed'] += 1
+                print(_inFlightStopNotice(student_name, row.get('student_id', '?')))
+            raise   # a stop while the conversation was still being fetched posted nothing: no count, no notice
         except Exception as e:
+            if posting and _deliveryUnconfirmed(e):
+                # Not a confirmed failure: Canvas may have taken the reply, and the row stays unsent.
+                # Count and log before printing, so a stop during the notice can't lose either.
+                progress['unconfirmed'] += 1
+                logger.info(f"add_message({convo_id}) got no answer for {student_name}; "
+                            f"the feedback may have been sent: {e}")   # INFO: the notice below is the console copy
+                print(_unconfirmedSendNotice(student_name, row.get('student_id', '?'), e, lead="     "))
+                return False
             logger.warning(f"add_message({convo_id}) failed for {student_name}: {e}")
             print(f"     ERROR: {e}")
             return False
@@ -3182,19 +3282,69 @@ class CanvigatorQuiz:
             quiz_summary.at[row_index, 'finish'] = sub.finished_at
             quiz_summary.at[row_index, 'minutes'] = sub.time_spent / 60.0
 
-    def _confirmBonusAward(self, quiz_summary):
-        """Show what a live award-bonus run will change on Canvas and ask; True only on 'y'."""
-        awarded = quiz_summary[quiz_summary['bonus'] > 0]
+    def _confirmBonusAward(self, quiz_summary, submitted_ids):
+        """Show what a live award-bonus run will change on Canvas and ask; True only on 'y'.
+
+        Only students with a Canvas submission are counted, because the award loop walks
+        the submissions; Ctrl-C or closed input at the prompt cancels.
+        """
+        global SEND_STOPPED_EARLY, TASK_CANCELLED
+        awarded = quiz_summary[(quiz_summary['bonus'] > 0) & quiz_summary['id'].isin(submitted_ids)]
         if awarded.empty:
             return True
+        total = awarded['bonus'].sum()
         print(f"\nAbout to award bonus points on Canvas for '{self.canvas_quiz.title}': "
-              f"{len(awarded)} student(s), {awarded['bonus'].sum():g} points in total.")
-        print("Canvas replaces any bonus already on a student's attempt (it does not add), so a later "
-              "partner-only or retake-only run overwrites this one. Each student also gets a comment.")
-        if input("Award these bonus points? [y/N]: ").strip().lower() != 'y':
+              f"{len(awarded)} student(s), {total:g} point{'' if total == 1 else 's'} in total.")
+        print("Canvas replaces (does not add to) a bonus already on an attempt, so a later partner-only "
+              "or retake-only run won't add to this one and may replace it. Each student also gets a comment.")
+        try:
+            answer = input("Award these bonus points? [y/N]: ")
+        except (EOFError, KeyboardInterrupt):
+            print()   # end the prompt line that Ctrl-C / Ctrl-D left open
+            SEND_STOPPED_EARLY = True   # exit 130, as for a stopped send
+            answer = ''
+        if answer.strip().lower() != 'y':
             print("Cancelled; nothing was changed on Canvas.")
+            if not SEND_STOPPED_EARLY:
+                TASK_CANCELLED = True
             return False
         return True
+
+    def _detectedBonusIds(self):
+        """Return the ids that partner and/or retake detection gave a bonus above 0.
+
+        Detection can run on saved attempts, so an id here need not be in the fresh quiz report.
+        """
+        ids = set()
+        for frame, column in ((getattr(self, 'df_paired_students', None), 'bonus'),
+                              (getattr(self, 'df_retake_students', None), 'retake_bonus')):
+            if frame is not None:
+                ids.update(frame.loc[frame[column] > 0, 'id'].tolist())
+        return ids
+
+    def _warnBonusWithoutSubmission(self, quiz_summary, submitted_ids, subs_df):
+        """Print the students who earned a bonus but have no Canvas submission to put it on.
+
+        Starts from the ids detection gave a bonus, not from the quiz report: a qualifier found
+        in saved attempts who has since left both the report and Canvas's submissions (the set
+        ``submitted_ids``) has no row in ``quiz_summary``. Such a student is listed after the
+        others, by the name the attempts data (``subs_df``) holds for them, or by id alone.
+        """
+        missing = self._detectedBonusIds() - submitted_ids
+        in_report = quiz_summary[quiz_summary['id'].isin(missing)]
+        listed = [f"{r['name']} (id: {r['id']})" for _, r in in_report.iterrows()]
+        saved_names = {}
+        if 'name' in subs_df.columns:
+            named = subs_df.dropna(subset=['name'])
+            saved_names = dict(zip(named['id'], named['name']))
+        for sid in sorted(missing - set(quiz_summary['id'])):
+            if sid in saved_names:
+                listed.append(f"{saved_names[sid]} (id: {sid}, not in the quiz report)")
+            else:
+                listed.append(f"id: {sid} (not in the quiz report)")
+        if listed:
+            print(f"\nNote: {len(listed)} student(s) earned a bonus but have no Canvas submission, "
+                  f"so none is awarded: {', '.join(listed)}")
 
     def awardBonusPoints(self, dry_run=False):
         """Award bonus points to students by setting fudge points (partner bonus, retake bonus, or both)."""
@@ -3229,7 +3379,10 @@ class CanvigatorQuiz:
         quiz_summary['start'] = 'n/a'
         quiz_summary['finish'] = 'n/a'
         quiz_summary['minutes'] = 0.0
-        quiz_summary['score_w_bonus'] = 0.0
+        # Until a bonus is given on Canvas, a student's score is unchanged (e.g. no Canvas submission to put it on).
+        # astype(float): a whole-number score column would otherwise reject a fractional bonus (e.g. 8 + 1.5).
+        quiz_summary['score_w_bonus'] = quiz_summary['score'].astype(float)
+        quiz_summary['bonus_awarded'] = 0.0
 
         # Sort quiz_summary by the second word in 'name' column
         quiz_summary['lastname'] = quiz_summary['name'].str.split().str[1]
@@ -3237,7 +3390,12 @@ class CanvigatorQuiz:
         quiz_summary.drop(columns='lastname', inplace=True)
         quiz_summary.reset_index(drop=True, inplace=True)
 
-        if not dry_run and not self._confirmBonusAward(quiz_summary):
+        # The awards walk Canvas submissions, so count and confirm against the same list.
+        subs = list(self.canvas_quiz.get_submissions())
+        submitted_ids = {sub.user_id for sub in subs}
+        self._warnBonusWithoutSubmission(quiz_summary, submitted_ids, subs_df)
+
+        if not dry_run and not self._confirmBonusAward(quiz_summary, submitted_ids):
             return
 
         # Get the Canvas Assignment corresponding to this quiz (needed for leaving submission comments)
@@ -3246,10 +3404,13 @@ class CanvigatorQuiz:
         if dry_run:
             print("\n=== DRY RUN MODE - No changes will be made to Canvas ===\n")
 
-        subs = self.canvas_quiz.get_submissions()
-        for _, sub in enumerate(subs):
+        for sub in subs:
             # Get row from quiz_summary where column 'id' matches sub.user_id
             row = quiz_summary[quiz_summary['id'] == sub.user_id]
+            if row.empty:
+                # e.g. the Test Student: on Canvas but not in the quiz report, so there's no bonus to give
+                logger.info(f"Skipping submission from user {sub.user_id}: not in the quiz report")
+                continue
 
             # Canvas may return a lower score than the student_analysis report if the
             # student retook the quiz and did worse than on their best attempt(s); log a note when they differ.
@@ -3305,6 +3466,7 @@ class CanvigatorQuiz:
                         logger.info(f"Awarded {bonus_val} bonus to student {sub.user_id}")
 
                 quiz_summary.at[row.index[0], 'score_w_bonus'] = row['score'].values[0] + bonus_val
+                quiz_summary.at[row.index[0], 'bonus_awarded'] = bonus_val
 
             else:
                 quiz_summary.at[row.index[0], 'score_w_bonus'] = row['score'].values[0]
@@ -3315,3 +3477,6 @@ class CanvigatorQuiz:
 
         if dry_run:
             print(f"\n[DRY RUN] No changes were made to Canvas. Review output: {quiz_summary_csv}")
+        else:
+            n_awarded = int((quiz_summary['bonus_awarded'] > 0).sum())
+            print(f"\nAwarded bonus points to {n_awarded} student(s) on Canvas. Scores saved: {quiz_summary_csv}")
