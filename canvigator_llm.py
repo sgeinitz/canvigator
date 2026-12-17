@@ -1226,7 +1226,7 @@ def _probe_audio_duration_secs(audio_path):
 _TRANSCRIBE_USER_PROMPT = "Transcribe this audio recording."
 # The audio model sometimes repeats that instruction at the start or end of its output.
 _PROMPT_ECHO_RE = re.compile(
-    r'^\s*transcribe this audio recording[.!?:]?\s*|\s*\btranscribe this audio recording[.!?:]?\s*$',
+    r'^\s*transcribe this audio recording\b[.!?:]?\s*|\s*\btranscribe this audio recording[.!?:]?\s*$',
     re.IGNORECASE,
 )
 

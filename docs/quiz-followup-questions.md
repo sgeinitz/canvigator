@@ -436,7 +436,8 @@ original question. Two model pipelines are used depending on `question_mode`:
   image against the question context.
 
 Each reply is graded with N=3 self-consistency passes and a majority vote;
-`confidence=borderline` flags the rows worth instructor review before sending.
+`confidence=borderline` (the runs split) or `confidence=low` (they agreed but some
+runs failed) flags the rows worth instructor review before sending.
 The grader is also primed with the structured rubric and exemplars from
 `*_open_ended_*.csv`, plus up to 3 prior pass + 3 prior fail
 `sent_assessment=1` responses for the same question (sampled from the

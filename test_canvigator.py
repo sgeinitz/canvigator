@@ -4482,6 +4482,7 @@ class TestTranscribeAudio:
         ('Transcribe this audio recording: so the base case', 'so the base case'),
         ('transcribe this audio recording.', ''),
         ('I asked it to transcribe this audio recording for me and it did', 'I asked it to transcribe this audio recording for me and it did'),
+        ('Transcribe this audio recordings are useful', 'Transcribe this audio recordings are useful'),
     ])
     def test_prompt_echo_is_removed(self, raw, expected, tmp_path, monkeypatch):
         """The model sometimes repeats its instruction at the start or end of a chunk; that echo is dropped, speech is kept."""
