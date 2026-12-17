@@ -61,7 +61,11 @@ def setup_logging():
 def prompt_for_index(prompt_msg, max_index):
     """Prompt the user for a 1-based numeric index, retrying on invalid input. Returns a 0-based index."""
     while True:
-        raw = input(prompt_msg)
+        try:
+            raw = input(prompt_msg)
+        except (EOFError, KeyboardInterrupt):   # Ctrl-D or Ctrl-C at the picker: stop without a traceback
+            print("\nCancelled.")
+            sys.exit(130)
         try:
             index = int(re.sub(r'\D', '', raw))
         except ValueError:
