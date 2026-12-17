@@ -5,6 +5,8 @@ import logging
 from pathlib import Path
 from datetime import datetime, timezone
 
+import pandas as pd
+
 logger = logging.getLogger(__name__)
 
 
@@ -122,6 +124,29 @@ def find_csvs_in_window(data_path, pattern, since_date, exclude_substr=None):
 
     matches.sort(key=lambda t: t[0])
     return [Path(data_path) / fname for _, fname in matches]
+
+
+def blank_empty_cells(df, columns):
+    """Replace empty cells with '' in the named text columns of a DataFrame read from a CSV, in place.
+
+    ``pd.read_csv`` reads an empty cell back as NaN. NaN is truthy and formats as
+    "nan", so it passes an ``if value:`` check and ends up in text meant for a
+    model or a student (e.g. "Topic keywords: nan"). Columns the file doesn't
+    have are skipped. Returns ``df``.
+    """
+    for column in columns:
+        if column in df.columns:
+            df[column] = df[column].astype(object).where(df[column].notna(), '')
+    return df
+
+
+def cell_text(value):
+    """Return one CSV cell as stripped text, with '' for an empty cell (which pandas reads back as NaN).
+
+    For the files whose columns can't simply be blanked on load, because other code tests them for NaN.
+    ``str(value or '')`` does not do this: NaN is truthy, so it gives "nan".
+    """
+    return '' if pd.isna(value) else str(value).strip()
 
 
 def selectCSVFromList(directory, keyword, prompt_msg, verbose=False):

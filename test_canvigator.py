@@ -7746,6 +7746,7 @@ class TestTaggingFailureReporting:
         """
         import os
         import sys
+        repo = Path(__file__).parent
         wrapper = tmp_path / 'run_cli.py'
         wrapper.write_text(
             "import runpy, sys\n"
@@ -7768,18 +7769,20 @@ class TestTaggingFailureReporting:
             "        print(f'exported {self.title}')\n"
             "cq.CanvigatorQuiz = FakeQuiz\n"
             "sys.argv = ['canvigator.py', 'get-quiz-questions', '--all', '--tag']\n"
-            "runpy.run_path('canvigator.py', run_name='__main__')\n"
+            f"runpy.run_path({str(repo / 'canvigator.py')!r}, run_name='__main__')\n"
         )
         env = {k: os.environ[k] for k in ('PATH', 'HOME', 'PYTHONHOME') if k in os.environ}
-        repo = str(Path(__file__).parent)
-        env.update(CANVAS_URL='https://canvas.invalid', CANVAS_TOKEN='fake', PYTHONPATH=repo)
+        env.update(CANVAS_URL='https://canvas.invalid', CANVAS_TOKEN='fake', PYTHONPATH=str(repo))
+        # Run in tmp_path: the made-up warning and error this logs must not land in the repo's own log file.
         result = subprocess.run([sys.executable, str(wrapper)], capture_output=True, text=True,
-                                cwd=repo, env=env, timeout=30)
+                                cwd=tmp_path, env=env, timeout=30)
         out = result.stdout + result.stderr
         assert 'exported Quiz A' in result.stdout
         if stops:
             assert result.returncode != 0, out
-            assert 'LLMAccountError' in result.stderr
+            assert result.returncode == 1, out
+            assert 'ERROR - Ollama refused the request (HTTP 402)' in result.stderr   # its message, without a traceback
+            assert 'Traceback' not in result.stderr
             assert 'Quiz C' not in result.stdout
             assert '*** Done ***' not in result.stdout
         else:
@@ -7820,6 +7823,438 @@ class TestGenerationFailureReporting:
         assert len(df) == 9
         assert df.groupby('position')['open_ended_question'].apply(lambda s: s.notna().any()).tolist() == [True, False, True]
         assert any('1 of 3 questions' in r.message and 'Q2' in r.message for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# Empty CSV cells (read back by pandas as NaN) must not reach a prompt or the digest as "nan"
+# ---------------------------------------------------------------------------
+
+def _mentions_nan(text):
+    """Return True when ``text`` has 'nan' as a word of its own (not inside e.g. 'dominant')."""
+    import re
+    return re.search(r'\bnan\b', text, re.IGNORECASE) is not None
+
+
+class TestEmptyCellsAreNotNan:
+    """An empty cell in a tagged or open-ended CSV comes back as NaN, which is truthy and formats as 'nan'."""
+
+    OE_COLUMNS = ['selected_question', 'question_id', 'position', 'question_name', 'keywords', 'question_mode',
+                  'est_difficulty', 'open_ended_question', 'assessment_guide', 'rubric_json', 'exemplar_pass',
+                  'exemplar_pass_note', 'exemplar_fail', 'exemplar_fail_note', 'original_question_text']
+    BLANKED = ['keywords', 'assessment_guide', 'rubric_json', 'exemplar_pass', 'exemplar_pass_note',
+               'exemplar_fail', 'exemplar_fail_note', 'original_question_text']
+
+    def _open_ended_row(self, data_path, legacy=False, **cells):
+        """Save an open-ended CSV with one selected row for question 100 (text cells empty unless given) and load it back."""
+        row = dict.fromkeys(self.OE_COLUMNS, '')
+        row.update(selected_question=1, question_id=100, position=3, open_ended_question='Explain base cases.')
+        row.update(cells)
+        columns = [c for c in self.OE_COLUMNS if not (legacy and c == 'selected_question')]
+        pd.DataFrame([row], columns=columns).to_csv(data_path / 'quiz3_999_open_ended_20260101.csv', index=False)
+        return _bare_quiz(data_path)._loadOpenEndedQuestions()[100]
+
+    @staticmethod
+    def _grading_prompt(oe_row, tmp_path, monkeypatch):
+        """Grade one made-up 'explain' reply against ``oe_row`` and return the prompt the model was given."""
+        import json
+        import canvigator_llm
+        seen = []
+
+        def chat(model=None, messages=None, **_kw):
+            seen.append(messages[-1]['content'])
+            return {'message': {'content': json.dumps({'result': 'pass', 'feedback': 'ok'})}}
+
+        client = MagicMock()
+        client.chat.side_effect = chat
+        monkeypatch.setattr(canvigator_llm, '_make_client', lambda cloud=False: client)
+        monkeypatch.setattr(canvigator_llm, 'transcribe_audio', lambda *a, **k: 'the student transcript')
+        audio = tmp_path / 'a.wav'
+        audio.write_bytes(b'x' * 4096)
+        reply = {'student_id': 1, 'student_name': 'Ann', 'question_id': 100, 'question_mode': 'explain', 'audio_path': str(audio)}
+        canvigator_llm.assess_replies([reply], oe_row, n_consistency=1)
+        assert len(seen) == 1
+        return seen[0]
+
+    @pytest.mark.parametrize('untagged', [(2,), (1, 2, 3)])
+    def test_untagged_question_gets_no_keywords_line_in_generation_prompts(self, untagged, tmp_path, monkeypatch):
+        """A question that failed tagging has an empty keywords cell: none of its prompts says 'Topic keywords: nan'."""
+        import canvigator_llm
+        import canvigator_quiz
+        rows = _gen_rows(3)
+        for row in rows:
+            if row['position'] in untagged:
+                row['keywords'] = ''
+        path = tmp_path / 'quiz999_questions_w_tags_20260101.csv'
+        pd.DataFrame(rows).to_csv(path, index=False)
+        prompts = []
+        client = _fake_chat_client(lambda user: prompts.append(user) or False)
+        monkeypatch.setattr(canvigator_llm, '_make_client', lambda cloud=False: client)
+        canvigator_quiz.generateOpenEndedQuestions(path)
+        assert len(prompts) == 33   # per question: classify, candidates, then a guide, rubric and exemplars for each of 3
+        assert not [p for p in prompts if _mentions_nan(p)]
+        for position in (1, 2, 3):
+            mine = [p for p in prompts if f'Question {position} text' in p]
+            assert len(mine) == 11
+            with_keywords = [p for p in mine if p.startswith(f'Topic keywords: topic{position}\n')]
+            assert len(with_keywords) == (0 if position in untagged else 11)
+            if position in untagged:
+                assert not [p for p in mine if 'Topic keywords' in p]
+        saved = pd.read_csv(next(tmp_path.glob('*open_ended*')))
+        assert len(saved) == 9
+        assert saved['keywords'].isna().tolist() == [position in untagged for position in (1, 2, 3) for _ in range(3)]
+
+    @pytest.mark.parametrize('legacy', [False, True])
+    def test_open_ended_row_is_loaded_with_empty_text_not_nan(self, legacy, tmp_path):
+        """Empty text cells of the open-ended CSV load as '' (also in the old one-row-per-question format); the rest is untouched."""
+        row = self._open_ended_row(tmp_path, legacy=legacy)
+        assert {column: row[column] for column in self.BLANKED} == dict.fromkeys(self.BLANKED, '')
+        assert row['question_mode'] == 'explain'   # an empty mode means 'explain' for every task that reads the row
+        assert row['open_ended_question'] == 'Explain base cases.'
+        assert int(row['question_id']) == 100 and int(row['position']) == 3
+        if not legacy:
+            assert int(row['selected_question']) == 1
+
+    def test_filled_cells_are_loaded_unchanged(self, tmp_path):
+        """Only empty cells are blanked: text that is there stays as written."""
+        row = self._open_ended_row(tmp_path, keywords='recursion, base case', question_mode='draw',
+                                   assessment_guide='Look for a base case.', exemplar_pass='It stops at n == 0.')
+        assert (row['keywords'], row['question_mode']) == ('recursion, base case', 'draw')
+        assert (row['assessment_guide'], row['exemplar_pass']) == ('Look for a base case.', 'It stops at n == 0.')
+        assert row['exemplar_fail'] == ''
+
+    def test_grading_prompt_leaves_out_what_the_row_does_not_have(self, tmp_path, monkeypatch):
+        """Empty keywords, guide, examples and original question: the grading prompt has none of those lines, and no 'nan'."""
+        prompt = self._grading_prompt(self._open_ended_row(tmp_path, question_mode='explain'), tmp_path, monkeypatch)
+        assert not _mentions_nan(prompt)
+        for absent in ('Topic keywords', 'Original quiz question', 'Assessment guide', 'Calibration exemplars',
+                       'Passing example', 'Failing example'):
+            assert absent not in prompt
+        assert 'Follow-up question asked: Explain base cases.' in prompt
+        assert 'the student transcript' in prompt
+
+    def test_grading_prompt_keeps_what_the_row_has(self, tmp_path, monkeypatch):
+        """A row with keywords, a guide and one example still gives the model those lines (and no line for the empty example)."""
+        oe_row = self._open_ended_row(tmp_path, question_mode='explain', keywords='recursion', assessment_guide='Look for a base case.',
+                                      exemplar_pass='It stops at n == 0.', original_question_text='What ends the recursion?')
+        prompt = self._grading_prompt(oe_row, tmp_path, monkeypatch)
+        assert 'Topic keywords: recursion' in prompt
+        assert 'Original quiz question: What ends the recursion?' in prompt
+        assert 'Assessment guide (instructor framing): Look for a base case.' in prompt
+        assert 'Passing example: "It stops at n == 0."' in prompt
+        assert 'Failing example' not in prompt and not _mentions_nan(prompt)
+
+    @pytest.mark.parametrize('mode_cell', ['', '  '])
+    def test_empty_question_mode_loads_as_explain(self, mode_cell, tmp_path):
+        """An empty or blank mode cell loads as 'explain'; a mode that is there is unchanged."""
+        assert self._open_ended_row(tmp_path, question_mode=mode_cell)['question_mode'] == 'explain'
+        assert self._open_ended_row(tmp_path, question_mode='draw')['question_mode'] == 'draw'
+
+    def test_file_without_a_question_mode_column_still_loads(self, tmp_path):
+        """An open-ended CSV that has no question_mode column at all loads as before (the tasks default to 'explain')."""
+        pd.DataFrame([{'selected_question': 1, 'question_id': 100, 'open_ended_question': 'Explain base cases.'}]).to_csv(
+            tmp_path / 'quiz3_999_open_ended_20260101.csv', index=False)
+        row = _bare_quiz(tmp_path)._loadOpenEndedQuestions()[100]
+        assert row['open_ended_question'] == 'Explain base cases.' and 'question_mode' not in row
+
+    def _send_follow_up(self, tmp_path, rows, capsys):
+        """Run send-follow-up-question for real ('y' at each prompt, fake Canvas) on made-up open-ended rows.
+
+        Student 1 missed question 100. Returns the quiz and what was printed.
+        """
+        quiz = _followup_quiz(tmp_path)
+        pd.DataFrame(rows).to_csv(tmp_path / 'quiz3_999_open_ended_20260101.csv', index=False)
+        quiz._tryLoadRecentSubmissions = lambda: True
+        quiz.all_subs_by_question = pd.DataFrame([{'id': 1, 'attempt': 1, 'question_id': 100, 'points': 0.0}])
+        quiz.canvas_course.canvas_course.course_code = 'CS 101'
+        quiz.canvas.create_conversation.return_value = [SimpleNamespace(id=511)]
+        with patch('builtins.input', return_value='y'):
+            quiz.sendFollowUpQuestions()
+        return quiz, capsys.readouterr().out
+
+    def test_send_records_explain_for_an_empty_mode_cell(self, tmp_path, capsys):
+        """send-follow-up-question shows and records the mode of a row with an empty mode cell as 'explain'."""
+        row = {'selected_question': 1, 'question_id': 100, 'question_mode': '', 'open_ended_question': 'Explain base cases.',
+               'keywords': 'recursion', 'original_question_text': 'orig'}
+        quiz, out = self._send_follow_up(tmp_path, [row], capsys)
+        assert quiz.canvas.create_conversation.call_count == 1
+        record = pd.read_csv(next(tmp_path.glob('quiz3_999_followup_sent_*.csv')))
+        assert record['question_mode'].tolist() == ['explain']
+        assert 'Mode: explain' in out
+
+    @pytest.mark.parametrize('row_mode_cell, recorded_mode, graded_as', [
+        ('', float('nan'), 'explain'), ('explain', float('nan'), 'explain'), ('draw', float('nan'), 'explain'),
+        ('explain', 'draw', 'draw'), ('draw', 'explain', 'explain'),
+    ])
+    def test_reply_with_an_empty_recorded_mode_is_graded_as_explain(self, row_mode_cell, recorded_mode, graded_as, tmp_path, monkeypatch):
+        """An empty mode in the send record means the voice instructions went out, so the reply is graded as 'explain'.
+
+        That holds whatever the row's mode is now. A mode that was recorded is kept.
+        """
+        import json
+        import canvigator_llm
+        oe_row = self._open_ended_row(tmp_path, question_mode=row_mode_cell)
+        calls = []
+
+        def chat(model=None, messages=None, **_kw):
+            calls.append(messages[-1])
+            return {'message': {'content': json.dumps({'result': 'pass', 'feedback': 'ok'})}}
+
+        client = MagicMock()
+        client.chat.side_effect = chat
+        monkeypatch.setattr(canvigator_llm, '_make_client', lambda cloud=False: client)
+        monkeypatch.setattr(canvigator_llm, 'transcribe_audio', lambda *a, **k: 'the student transcript')
+        media = tmp_path / 'reply.bin'
+        media.write_bytes(b'x' * 4096)
+        reply = {'student_id': 1, 'student_name': 'Ann', 'question_id': 100, 'question_mode': recorded_mode,
+                 'audio_path': str(media), 'attachment_path': str(media), 'conversation_id': 511, 'message_id': 9}
+        results = _bare_quiz(tmp_path)._assessQuestionReplies(100, [reply], oe_row, None, 'm', False, {})
+        assert [(r['question_mode'], r['result']) for r in results] == [(graded_as, 'pass')]
+        assert len(calls) == 3   # graded by the model (three self-consistency runs), not skipped for lack of media
+        assert ('the student transcript' in calls[0]['content']) == (graded_as == 'explain')
+
+    @pytest.mark.parametrize('value, text', [
+        (None, ''), (float('nan'), ''), (pd.NA, ''), ('', ''), ('   ', ''), ('  It stops.  ', 'It stops.'),
+        (0, '0'), (0.67, '0.67'), (False, 'False'),
+    ])
+    def test_cell_text(self, value, text):
+        """cell_text gives '' for every kind of empty cell, and the stripped text of anything else (0 and False included)."""
+        from canvigator_utils import cell_text
+        assert cell_text(value) == text
+        if isinstance(value, float):
+            assert cell_text(pd.Series([value]).iloc[0]) == text   # the numpy float a DataFrame hands back
+
+    def test_blank_empty_cells_changes_only_the_empty_cells_of_the_named_columns(self):
+        """Values that are there keep their type; columns that are not named, or not in the file, are left alone."""
+        from canvigator_utils import blank_empty_cells
+        df = pd.DataFrame({'keywords': ['loops', None], 'points': [1.5, float('nan')], 'other': [float('nan'), 'x']})
+        assert blank_empty_cells(df, ['keywords', 'points', 'not_in_the_file']) is df
+        assert df['keywords'].tolist() == ['loops', '']
+        assert df['points'].tolist() == [1.5, ''] and isinstance(df['points'][0], float)
+        assert pd.isna(df['other'][0])
+
+    def _assessments_from_csv(self, tmp_path, rows):
+        """Round-trip made-up assessment rows through a CSV, so empty cells come back as pandas reads them."""
+        path = tmp_path / 'assessments.csv'
+        pd.DataFrame(rows).to_csv(path, index=False)
+        return pd.read_csv(path)
+
+    def test_approved_example_without_a_transcript_is_left_out(self, tmp_path):
+        """A sent assessment with an empty transcript is no calibration example; empty feedback stays empty, not 'nan'."""
+        import canvigator_llm
+        base = {'question_id': 100, 'sent_assessment': 1, 'question_mode': 'explain'}
+        df = self._assessments_from_csv(tmp_path, [
+            dict(base, student_id=1, result='pass', transcript='', feedback='Graded by hand.'),
+            dict(base, student_id=2, result='pass', transcript='It stops at n == 0.', feedback=''),
+            dict(base, student_id=3, result='fail', transcript='It never stops.', feedback='No base case named.'),
+        ])
+        examples = _bare_quiz(tmp_path)._collectLockedExamples(df, 100)
+        assert examples == [
+            {'response': 'It stops at n == 0.', 'result': 'pass', 'feedback': ''},
+            {'response': 'It never stops.', 'result': 'fail', 'feedback': 'No base case named.'},
+        ]
+        assert not _mentions_nan(canvigator_llm._render_locked_examples_block(examples))
+
+    def test_digest_theme_prompt_has_no_nan_for_empty_cells(self, tmp_path):
+        """Empty result, confidence, transcript and feedback cells of the assessments CSV are left out of the digest's prompt."""
+        from canvigator_digest import _buildFollowupThemePrompt
+        rows = self._assessments_from_csv(tmp_path, [
+            {'student_id': 1, 'result': 'fail', 'confidence': '', 'transcript': '', 'feedback': ''},
+            {'student_id': 2, 'result': 'fail', 'confidence': 'high', 'transcript': 'It never stops.', 'feedback': 'No base case.'},
+            {'student_id': 3, 'result': '', 'confidence': 'borderline', 'transcript': '', 'feedback': ''},
+        ]).to_dict('records')
+        prompt = _buildFollowupThemePrompt('quiz3', 100, rows, 'explain')
+        assert not _mentions_nan(prompt)
+        assert 'Student 1 (result=fail):' in prompt
+        assert 'Student 2 (result=fail, confidence=high):' in prompt
+        assert 'Student 3 (confidence=borderline):' in prompt
+        assert 'Transcript: It never stops.' in prompt and 'Grader feedback: No base case.' in prompt
+        assert prompt.count('Transcript:') == 1 and prompt.count('Grader feedback:') == 1
+
+        drawing_prompt = _buildFollowupThemePrompt('quiz3', 100, rows, 'draw')   # this mode has no transcripts
+        assert not _mentions_nan(drawing_prompt)
+        assert 'Student 3 (confidence=borderline):' in drawing_prompt
+        assert drawing_prompt.count('Grader feedback:') == 1 and 'Transcript:' not in drawing_prompt
+
+    def test_empty_question_mode_does_not_break_the_rubric_parser(self, tmp_path):
+        """An empty question_mode cell used to raise AttributeError ('float' has no 'strip') when grading began."""
+        import canvigator_llm
+        _rubric, exemplars, mode = canvigator_llm._parse_rubric_from_row(self._open_ended_row(tmp_path))
+        assert mode == 'explain'
+        assert set(exemplars.values()) == {''}
+
+    def _write_open_ended(self, data_path, rows, legacy=False):
+        """Save an open-ended CSV from (selected_question, question_id, open_ended_question) tuples."""
+        frame = pd.DataFrame([{'selected_question': sel, 'question_id': qid, 'question_mode': 'explain',
+                               'open_ended_question': text, 'keywords': 'k', 'original_question_text': 'orig'}
+                              for sel, qid, text in rows])
+        if legacy:
+            frame = frame.drop(columns='selected_question')
+        frame.to_csv(data_path / 'quiz3_999_open_ended_20260101.csv', index=False)
+
+    @pytest.mark.parametrize('text', ['', '   '])
+    def test_selected_row_without_a_question_is_skipped_and_named(self, text, tmp_path, caplog):
+        """A selected row whose question cell is empty is not used; one warning says why, and other questions still load."""
+        self._write_open_ended(tmp_path, [(1, 100, text), (0, 100, 'Explain it.'), (0, 100, ''), (1, 200, 'Draw a heap.')])
+        with caplog.at_level('WARNING'):
+            rows = _bare_quiz(tmp_path)._loadOpenEndedQuestions()
+        assert list(rows) == [200]
+        assert rows[200]['open_ended_question'] == 'Draw a heap.'
+        # One warning, not also "no `selected_question` row marked" for the same question. Its wording prepares the
+        # tasks' own next line ("No `selected_question=1` rows found"), which would otherwise contradict it.
+        assert [r.message for r in caplog.records] == [
+            "quiz3_999_open_ended_20260101.csv: question_id(s) [100]: a row marked selected_question=1 has no question "
+            "text, so it is ignored as if it were not marked. Fill in its question or select another candidate."]
+
+    @pytest.mark.parametrize('rows', [[(1, 100, 'Explain it.'), (1, 100, '')], [(1, 100, ''), (1, 100, 'Explain it.')]])
+    def test_selected_row_without_a_question_does_not_hide_another_selected_row(self, rows, tmp_path, caplog):
+        """Two rows selected for one question, one of them empty, in either order: the one with a question is used."""
+        self._write_open_ended(tmp_path, rows)
+        with caplog.at_level('WARNING'):
+            loaded = _bare_quiz(tmp_path)._loadOpenEndedQuestions()
+        assert loaded[100]['open_ended_question'] == 'Explain it.'
+        assert len(caplog.records) == 1 and 'is ignored as if it were not marked' in caplog.records[0].message
+
+    def test_unselected_empty_candidates_are_not_reported(self, tmp_path, caplog):
+        """Empty rows that are not selected (generation pads a short list with them) raise no warning."""
+        self._write_open_ended(tmp_path, [(1, 100, 'Explain it.'), (0, 100, ''), (0, 100, '')])
+        with caplog.at_level('WARNING'):
+            rows = _bare_quiz(tmp_path)._loadOpenEndedQuestions()
+        assert list(rows) == [100] and caplog.records == []
+
+    def test_old_format_row_without_a_question_is_skipped_and_named(self, tmp_path, caplog):
+        """In the old one-row-per-question format, a row with an empty question is skipped the same way."""
+        self._write_open_ended(tmp_path, [(1, 100, ''), (1, 200, 'Draw a heap.')], legacy=True)
+        with caplog.at_level('WARNING'):
+            rows = _bare_quiz(tmp_path)._loadOpenEndedQuestions()
+        assert list(rows) == [200]
+        assert len(caplog.records) == 1
+        message = caplog.records[0].message
+        assert message.endswith('question_id(s) [100]: the row has no question text, so it is ignored.')
+        assert 'selected' not in message and 'candidate' not in message   # this format has neither
+
+    def test_no_assignment_is_created_from_a_selected_row_without_a_question(self, tmp_path, capsys):
+        """create-follow-up-assignment used to offer an assignment whose question text was 'nan'; now it creates nothing."""
+        import canvigator_followup as cf
+        quiz = _followup_quiz(tmp_path)
+        self._write_open_ended(tmp_path, [(1, 100, ''), (0, 100, 'Explain it.')])
+        with patch('builtins.input', side_effect=AssertionError('nothing should be asked')):
+            cf.createFollowUpAssignment(quiz)
+        quiz.canvas_course.canvas_course.create_assignment.assert_not_called()
+        out = capsys.readouterr().out
+        assert 'No `selected_question=1` rows found' in out
+        assert not _mentions_nan(out)
+
+    @pytest.mark.parametrize('selected_text, n_sent', [('Explain it.', 1), ('', 0)])
+    def test_no_follow_up_is_sent_from_a_selected_row_without_a_question(self, selected_text, n_sent, tmp_path, capsys):
+        """send-follow-up-question used to end in a TypeError on such a row; now it sends nothing.
+
+        The same run with a question in the selected row does send, so "nothing sent" is not an accident of the setup.
+        """
+        rows = [{'selected_question': sel, 'question_id': 100, 'question_mode': 'explain', 'open_ended_question': text,
+                 'keywords': 'k', 'original_question_text': 'orig'} for sel, text in ((1, selected_text), (0, 'Explain something else.'))]
+        quiz, out = self._send_follow_up(tmp_path, rows, capsys)
+        assert quiz.canvas.create_conversation.call_count == n_sent
+        assert ('No `selected_question=1` rows found' in out) == (n_sent == 0)
+        assert not _mentions_nan(out)
+
+    def test_replies_to_a_question_whose_selected_row_has_no_text_are_not_graded(self, tmp_path, capsys, monkeypatch):
+        """assess-replies skips the replies to such a question (no model call) and says which question."""
+        import canvigator_llm
+        quiz = _followup_quiz(tmp_path)
+        self._write_open_ended(tmp_path, [(1, 100, ''), (0, 100, 'Explain it.')])
+        pd.DataFrame([{'student_id': 1, 'student_name': 'Ann Lee', 'question_id': 100, 'question_mode': 'explain',
+                       'conversation_id': 511, 'message_id': 9, 'reply_text': '', 'audio_path': 'a.wav',
+                       'attachment_path': '', 'latest': True}]).to_csv(
+            tmp_path / 'quiz3_999_followup_replies_20260102.csv', index=False)
+        monkeypatch.setattr(canvigator_llm, 'assess_replies', MagicMock(side_effect=AssertionError('nothing should be graded')))
+        quiz.getFollowUpReplies = lambda **_kw: None   # the replies file above stands in for the fetch from Canvas
+        quiz.assessFollowUpReplies()
+        assert 'No selected open-ended question found for question_id 100' in capsys.readouterr().out
+
+    def test_digest_does_not_count_misses_on_a_tag_called_nan(self, tmp_path):
+        """A missed question with an empty keywords cell adds no tag to the digest's miss counts."""
+        from datetime import date
+        from canvigator_digest import _loadQuizMisses
+        pd.DataFrame([
+            {'question_id': 100, 'position': 1, 'keywords': 'loops, lists'},
+            {'question_id': 200, 'position': 2, 'keywords': ''},
+        ]).to_csv(tmp_path / 'quiz3_999_questions_w_tags_20260101.csv', index=False)
+        pd.DataFrame([
+            {'id': 1, 'question_id': 100, 'points': 0.0, 'points_possible': 1.0},
+            {'id': 1, 'question_id': 200, 'points': 0.0, 'points_possible': 1.0},
+        ]).to_csv(tmp_path / 'quiz3_999_all_subs_by_question_20260510.csv', index=False)
+        result = _loadQuizMisses(tmp_path, date(2026, 4, 1))
+        assert len(result) == 1
+        assert dict(result[0]['n_missed_per_tag']) == {'loops': 1, 'lists': 1}
+
+
+class TestAccountErrorReporting:
+    """How an Ollama account error (rejected key, no credit) reads to the instructor."""
+
+    def test_hint_does_not_tell_every_user_to_check_the_key(self):
+        """The local grading path has no key, so the hint names OLLAMA_API_KEY only as something for cloud models."""
+        import ollama
+        import canvigator_llm
+        client = MagicMock()
+        client.chat.side_effect = ollama.ResponseError('unauthorized', 401)
+        with pytest.raises(canvigator_llm.LLMAccountError) as exc:
+            canvigator_llm._chat_with_retry(client, model='m', messages=[])
+        message = str(exc.value)
+        assert message.endswith('Check your Ollama account; for a cloud model, also check OLLAMA_API_KEY.')
+        assert 'Check OLLAMA_API_KEY and' not in message
+
+    ACCOUNT_ERROR = "canvigator_llm.LLMAccountError('Ollama refused the request (HTTP 402): Add usage credits.')"
+
+    @pytest.mark.parametrize('argv, error, traceback_expected', [
+        (['generate-follow-up-questions'], ACCOUNT_ERROR, False),
+        (['get-quiz-questions', '--tag'], ACCOUNT_ERROR, False),
+        (['generate-follow-up-questions'], "RuntimeError('some other failure')", True),
+    ])
+    def test_cli_ends_an_account_error_with_its_message_not_a_traceback(self, argv, error, traceback_expected, tmp_path):
+        """Run the real canvigator.py (Canvas and the task faked): an account error prints its message and exits 1."""
+        import os
+        import sys
+        repo = Path(__file__).parent
+        wrapper = tmp_path / 'run_cli.py'
+        wrapper.write_text(
+            "import runpy, sys\n"
+            "from types import SimpleNamespace\n"
+            "from unittest.mock import MagicMock\n"
+            "import canvasapi, canvigator_llm, canvigator_utils as cu, canvigator_course as cc, canvigator_quiz as cq\n"
+            "canvasapi.Canvas = MagicMock()\n"
+            "cu.CanvigatorConfig = MagicMock()\n"
+            "course_choice = MagicMock()\n"
+            "course_choice.get_quizzes.return_value = [SimpleNamespace(title='Quiz A', published=True)]\n"
+            "cu.selectCourse = lambda canvas: course_choice\n"
+            "cu.selectFromList = lambda items, kind: items[0]\n"
+            "cc.CanvigatorCourse = MagicMock()\n"
+            "cu.selectCSVFromList = lambda *a, **k: 'tagged.csv'\n"
+            "def fail(*args, **kwargs):\n"
+            "    sys.stdout.write('\\r  spinner line left open  ')\n"
+            f"    raise {error}\n"
+            "cq.generateOpenEndedQuestions = fail\n"
+            "cq.CanvigatorQuiz = lambda *a, **k: SimpleNamespace(getQuizQuestions=fail)\n"
+            f"sys.argv = ['canvigator.py'] + {argv!r}\n"
+            f"runpy.run_path({str(repo / 'canvigator.py')!r}, run_name='__main__')\n"
+        )
+        env = {k: os.environ[k] for k in ('PATH', 'HOME', 'PYTHONHOME') if k in os.environ}
+        # Unbuffered and into one pipe, so stdout and stderr arrive in the order a terminal would show them.
+        env.update(CANVAS_URL='https://canvas.invalid', CANVAS_TOKEN='fake', PYTHONPATH=str(repo), PYTHONUNBUFFERED='1')
+        # Run in tmp_path, so the log line this writes doesn't land in the repo's own log file.
+        result = subprocess.run([sys.executable, str(wrapper)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                cwd=tmp_path, env=env, timeout=30)
+        out = result.stdout
+        assert result.returncode == 1, out
+        assert '*** Done ***' not in out
+        assert ('Traceback' in out) == traceback_expected
+        if traceback_expected:
+            assert 'RuntimeError: some other failure' in out   # any other error still ends as before
+        else:
+            # The open spinner line is ended first, so the error starts on a line of its own.
+            assert 'spinner line left open  \nERROR - Ollama refused the request (HTTP 402): Add usage credits.\n' in out
+            assert '*** Stopped: see the error above ***' in out
+            log = next(tmp_path.glob('canvigator_*.log')).read_text()
+            assert 'ERROR - Ollama refused the request (HTTP 402): Add usage credits.' in log   # in the log file too
 
 
 # ---------------------------------------------------------------------------

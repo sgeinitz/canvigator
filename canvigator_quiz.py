@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from requests.adapters import HTTPAdapter
 from canvigator_utils import today_str, selectCSVFromList, find_latest_csv, spin, spin_done, format_due_date, prompt_for_index
+from canvigator_utils import blank_empty_cells, cell_text
 from canvigator_assignment import _fetchAudio
 
 logger = logging.getLogger(__name__)
@@ -668,6 +669,35 @@ def _warnMissingRubricsOrExemplars(results):
         )
 
 
+# Text columns of *_open_ended_*.csv that the grading prompt is built from (open_ended_question itself is not
+# one of them: a selected row is expected to have it).
+_OPEN_ENDED_TEXT_COLUMNS = ['keywords', 'question_mode', 'assessment_guide', 'rubric_json', 'exemplar_pass',
+                            'exemplar_pass_note', 'exemplar_fail', 'exemplar_fail_note', 'original_question_text']
+
+
+def _dropRowsWithoutQuestionText(df, file_name):
+    """Drop the rows of an open-ended CSV that would be used but have no question text.
+
+    Those are the rows with ``selected_question == 1`` (every row, in the old format without that column) whose
+    ``open_ended_question`` cell is empty. Used as it was, such a cell (NaN) reached create-follow-up-assignment as
+    a question reading "nan" and ended send-follow-up-question in a TypeError. Returns the rows that are left and
+    the question ids that were dropped; one warning names those. The tasks then print their usual lines for a
+    question with nothing selected, so the warning says that the row counts as not marked.
+    """
+    text = df['open_ended_question']
+    no_text = text.isna() | (text.astype(str).str.strip() == '')
+    selected = 'selected_question' in df.columns
+    if selected:
+        no_text &= df['selected_question'] == 1
+    qids = {int(q) for q in df.loc[no_text, 'question_id'].dropna()} if 'question_id' in df.columns else set()
+    if qids:
+        which = "a row marked selected_question=1" if selected else "the row"
+        effect = ("so it is ignored as if it were not marked. Fill in its question or select another candidate."
+                  if selected else "so it is ignored.")
+        logger.warning(f"{file_name}: question_id(s) {sorted(qids)}: {which} has no question text, {effect}")
+    return df[~no_text], qids
+
+
 def generateOpenEndedQuestions(tagged_csv_path):
     """Generate open-ended questions from a *_questions_w_tags_*.csv.
 
@@ -690,6 +720,7 @@ def generateOpenEndedQuestions(tagged_csv_path):
             f"The file {tagged_csv_path.name} has no 'keywords' column. "
             f"Re-run 'get-quiz-questions --tag' first."
         )
+    blank_empty_cells(df, ['keywords'])   # a question that failed tagging: no "Topic keywords: nan" in its prompts
 
     rows = df.to_dict('records')
 
@@ -1675,12 +1706,20 @@ class CanvigatorQuiz:
                 f"The file {latest_file.name} has no 'open_ended_question' column. "
                 f"Re-run 'generate-follow-up-questions'."
             )
+        # A candidate can lack a guide, a rubric or an example (generation warns about those): the grading
+        # prompt then leaves that part out instead of giving the model "nan" for it.
+        blank_empty_cells(df, _OPEN_ENDED_TEXT_COLUMNS)
+        # An empty mode means 'explain' for every task that reads the row. Left empty, send-follow-up-question
+        # recorded it that way, and the reply was then graded as a drawing.
+        if 'question_mode' in df.columns:
+            df.loc[df['question_mode'].astype(str).str.strip() == '', 'question_mode'] = 'explain'
+        df, no_text_qids = _dropRowsWithoutQuestionText(df, latest_file.name)
 
         if 'selected_question' in df.columns:
             selected = df[df['selected_question'] == 1]
             all_qids = {int(q) for q in df['question_id'].dropna().unique()}
             chosen_qids = {int(q) for q in selected['question_id'].dropna().unique()}
-            missing = all_qids - chosen_qids
+            missing = all_qids - chosen_qids - no_text_qids   # those already have their own warning
             if missing:
                 logger.warning(
                     f"{latest_file.name}: no `selected_question` row marked for question_id(s) "
@@ -2145,6 +2184,12 @@ class CanvigatorQuiz:
         """Assess the latest replies to one follow-up question and return result dicts ready to merge."""
         print(f"\nAssessing {len(replies)} student replies for question_id {question_id}")
         print(f"  Question: {str(oe_row.get('open_ended_question', ''))[:100]}...")
+        # A send record written while an empty mode was passed through has an empty mode cell. That student
+        # was sent the voice instructions (every mode but 'draw' gets them), so the reply is graded as
+        # 'explain' whatever the row says now; with the empty mode it would be graded as a drawing.
+        for reply in replies:
+            if not cell_text(reply.get('question_mode')):
+                reply['question_mode'] = 'explain'
         print(f"  Mode: {replies[0].get('question_mode', 'explain')}")
 
         locked_examples = self._collectLockedExamples(existing_df, question_id)
@@ -2274,8 +2319,8 @@ class CanvigatorQuiz:
                 continue
             bucket = bucket.tail(self.LOCKED_EXAMPLES_PER_BUCKET)
             for _, row in bucket.iterrows():
-                transcript = str(row.get('transcript') or '').strip()
-                feedback = str(row.get('feedback') or '').strip()
+                transcript = cell_text(row.get('transcript'))   # an empty cell is '', not "nan"
+                feedback = cell_text(row.get('feedback'))
                 if not transcript:
                     continue
                 examples.append({
