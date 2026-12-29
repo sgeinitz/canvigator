@@ -374,6 +374,42 @@ class TestCollectStudentIds:
 class TestAnonymizeCsvFile:
     """Tests for _anonymizeCsvFile anonymization logic."""
 
+    @pytest.mark.parametrize('question_ids', ['11526075', '11526075;11526076'])
+    def test_event_question_ids_round_trip(self, tmp_path, question_ids):
+        """Sparse question ids stay intact whether or not any event has several ids."""
+        from canvigator_course import _anonymizeCsvFile
+        from canvigator_quiz import _events_frame
+        csv_file = tmp_path / 'events.csv'
+        anon_dir = tmp_path / 'anon'
+        anon_dir.mkdir()
+        events = _events_frame([
+            {'id': 100, 'attempt': 1, 'event': 'page_blurred', 'timestamp': 't', 'question_id': None,
+             'question_ids': '', 'blank_question_ids': ''},
+            {'id': 100, 'attempt': 1, 'event': 'question_answered', 'timestamp': 't', 'question_id': 11526075,
+             'question_ids': question_ids, 'blank_question_ids': '11526075'},
+        ])
+        events.insert(0, 'name', 'Alice')
+        events.to_csv(csv_file, index=False)
+
+        assert _anonymizeCsvFile(csv_file, anon_dir, {100: 111}) is True
+        out = pd.read_csv(anon_dir / csv_file.name, dtype=str, keep_default_na=False)
+        assert list(out['anon_id']) == ['111', '111']
+        assert 'name' not in out and 'id' not in out
+        assert list(out['question_id']) == ['', '11526075']
+        assert list(out['question_ids']) == ['', question_ids]
+        assert list(out['blank_question_ids']) == ['', '11526075']
+
+    def test_sparse_conversation_id(self, tmp_path):
+        """An unsent follow-up can leave a gap beside a large Canvas conversation id."""
+        from canvigator_course import _anonymizeCsvFile
+        csv_file = tmp_path / 'followup_sent.csv'
+        anon_dir = tmp_path / 'anon'
+        anon_dir.mkdir()
+        csv_file.write_text('student_id,conversation_id\n100,9007199254740993\n200,\n')
+        _anonymizeCsvFile(csv_file, anon_dir, {100: 111, 200: 222})
+        out = pd.read_csv(anon_dir / csv_file.name, dtype=str, keep_default_na=False)
+        assert list(out['conversation_id']) == ['9007199254740993', '']
+
     def test_standard_file(self, tmp_path):
         """Standard CSV: name/id replaced with anon_id, name and id columns dropped."""
         from canvigator_course import _anonymizeCsvFile
