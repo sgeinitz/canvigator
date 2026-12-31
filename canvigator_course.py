@@ -1268,7 +1268,8 @@ def _anonymizeCsvFile(csv_file, anon_dir, id_to_anon, drop_unmapped=False):
         sid = _toStudentId(x)
         return '' if sid is None else id_to_anon.get(sid, '')
 
-    df = pd.read_csv(csv_file)
+    # Read as text so values are copied as written; otherwise ids beside blank cells become floats.
+    df = pd.read_csv(csv_file, dtype=str)
     cols_before, n_rows_before = list(df.columns), len(df)
 
     df = _anonymizeStudentColumn(df, map_student_id, drop_unmapped)

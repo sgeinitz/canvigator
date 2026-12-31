@@ -467,6 +467,45 @@ class TestAnonymizeCsvFile:
         result = pd.read_csv(anon_dir / "other.csv")
         assert list(result.columns) == ['metric', 'value']
 
+    def test_events_question_ids_unchanged(self, tmp_path):
+        """Question ids beside blank cells are copied as written, not as '11526075.0'."""
+        from canvigator_course import _anonymizeCsvFile
+        from canvigator_quiz import _events_frame
+        anon_dir = tmp_path / "anon"
+        anon_dir.mkdir()
+        blurred = {'id': 100, 'attempt': 1, 'event': 'page_blurred', 'timestamp': 't', 'question_id': None,
+                   'question_ids': '', 'blank_question_ids': ''}
+        single = {**blurred, 'event': 'question_answered', 'question_id': 11526075,
+                  'question_ids': '11526075', 'blank_question_ids': '11526075'}
+        several = {**single, 'question_ids': '11526075;11526076'}
+
+        # One multi-id event makes pandas read the whole column as text, so check files with and without one.
+        for fname, rows in (('single.csv', [blurred, single]), ('several.csv', [blurred, single, several])):
+            df = _events_frame(rows)
+            df.insert(0, 'name', 'Alice')
+            df.to_csv(tmp_path / fname, index=False)
+            _anonymizeCsvFile(tmp_path / fname, anon_dir, {100: 111})
+
+        header = 'anon_id,attempt,event,timestamp,question_id,question_ids,blank_question_ids\n'
+        expected = header + '111,1,page_blurred,t,,,\n111,1,question_answered,t,11526075,11526075,11526075\n'
+        assert (anon_dir / 'single.csv').read_text() == expected
+        assert (anon_dir / 'several.csv').read_text() == (
+            expected + '111,1,question_answered,t,11526075,11526075;11526076,11526075\n')
+
+    def test_conversation_id_with_gap_unchanged(self, tmp_path):
+        """A conversation_id too large for a float keeps every digit when another row has none."""
+        from canvigator_course import _anonymizeCsvFile
+        csv_file = tmp_path / "quiz_followup_sent_20270101.csv"
+        anon_dir = tmp_path / "anon"
+        anon_dir.mkdir()
+        csv_file.write_text('student_id,student_name,question_id,conversation_id\n'
+                            '100,Alice,7,12340000000000567\n200,Bob,7,\n')
+
+        _anonymizeCsvFile(csv_file, anon_dir, {100: 111, 200: 222})
+
+        assert (anon_dir / csv_file.name).read_text() == (
+            'anon_id,question_id,conversation_id\n111,7,12340000000000567\n222,7,\n')
+
 
 # ---------------------------------------------------------------------------
 # canvigator_quiz algorithm tests
