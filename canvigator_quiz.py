@@ -2388,8 +2388,8 @@ class CanvigatorQuiz:
         every row with ``sent_assessment=0`` and a non-empty ``feedback`` value,
         posts the feedback text as a reply to the existing Canvas conversation
         (using the ``conversation_id`` captured at send time). Successful sends
-        flip ``sent_assessment`` to ``1`` and stamp ``sent_at``; the file is then
-        rewritten in place.
+        flip ``sent_assessment`` to ``1`` and stamp ``sent_at``; the file is
+        rewritten in place after each one.
         """
         pattern = f"{self.config.quiz_prefix}{self.canvas_quiz.id}_assessments_sent"
         if send_all:
@@ -2448,9 +2448,11 @@ class CanvigatorQuiz:
     def _sendAssessmentRows(self, df, to_send, dry_run, send_all):
         """Send (or preview) each row; return (n_sent, stopped_early, n_unconfirmed).
 
+        The CSV is saved after each send, so even a crash partway through can't
+        lose the record (sent_assessment=1) and make a re-run send a row again.
         A Ctrl-C / EOF stops the loop but is not re-raised, so the caller still
-        saves the rows already sent (sent_assessment=1) and a re-run doesn't
-        send them again. ``n_unconfirmed`` counts the replies that may have
+        saves once more (in case the stop cut a save short) and prints its
+        summary. ``n_unconfirmed`` counts the replies that may have
         reached Canvas although their rows stay unsent: Canvas gave no answer,
         or the stop landed while the reply was being posted.
         """
@@ -2461,6 +2463,7 @@ class CanvigatorQuiz:
             for idx, convo_id, row in to_send:
                 if self._sendOneAssessment(df, idx, convo_id, row, dry_run, send_all=send_all, progress=progress):
                     n_sent += 1
+                    df.to_csv(self._assessmentsPath(), index=False, columns=self.ASSESSMENTS_COLUMNS)
         except (KeyboardInterrupt, EOFError):
             SEND_STOPPED_EARLY = True
             logger.warning(f"send-follow-up-assessments {'preview ' if dry_run else ''}interrupted after {n_sent} sent")
@@ -2499,8 +2502,9 @@ class CanvigatorQuiz:
         Returns a list of ``(row_index, conversation_id, row_dict)`` tuples,
         one per row with ``sent_assessment=0``, non-empty ``feedback``, and a
         resolvable ``conversation_id`` (from the row itself or the manifest
-        lookup as a fallback). Rows for a follow-up assignment are left to
-        review-return-follow-up-assignment.
+        lookup as a fallback). A row with a blank ``result``, which decides the
+        message's closing line, is skipped with a warning. Rows for a
+        follow-up assignment are left to review-return-follow-up-assignment.
         """
         to_send = []
         for idx, row in df.iterrows():
@@ -2510,6 +2514,13 @@ class CanvigatorQuiz:
                 continue
             feedback = row.get('feedback', '')
             if pd.isna(feedback) or not str(feedback).strip():
+                continue
+            if not cell_text(row.get('result')):
+                logger.warning(
+                    f"'result' is blank for {row.get('student_name')} "
+                    f"(student_id={row['student_id']}, question_id={row['question_id']}) — skipping. "
+                    "Fill it in (pass or fail) and run this task again to send their feedback."
+                )
                 continue
             convo_id = row.get('conversation_id')
             if pd.isna(convo_id) or not convo_id:
