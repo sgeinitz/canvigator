@@ -519,11 +519,13 @@ Edit `result` / `feedback`, not the `llm_*` columns. The remaining columns
 Reads `*_followup_assessments.csv` and, for every row with `sent_assessment=0`
 and a non-empty `feedback` value, shows the full message and asks `[y/N]`
 before posting the feedback text as a reply on the existing follow-up
-conversation thread (`Conversation.add_message`). On success, sets
-`sent_assessment=1` and stamps `sent_at`, then rewrites the file in place. The
+conversation thread (`Conversation.add_message`). After each successful send, sets
+`sent_assessment=1`, stamps `sent_at`, and rewrites the file in place. The
 `--dry-run` flag previews what would be sent without touching Canvas (and
 leaves `sent_assessment=0`). Rows with `result=error` have empty feedback, so
-they are not sent until you write feedback for them. Rows that belong to a
+they are not sent until you write feedback for them. A row with feedback but a
+blank `result` is skipped with a warning, because `result` decides the message's
+closing line; fill it in and run the task again. Rows that belong to a
 follow-up assignment (non-empty `assignment_id`) are skipped; those are
 returned by
 [`review-return-follow-up-assignment`](#review-return-follow-up-assignment).

@@ -7647,6 +7647,57 @@ class TestFeedbackSendWithoutAnAnswer:
         assert any('S0' in r.message and 'may have been sent' in r.message for r in caplog.records)   # logged before the notice
 
 
+class TestFeedbackSendIsNeverRepeated:
+    """send-follow-up-assessments: a blank result is skipped, and a crash can't lose the record of earlier sends."""
+
+    @staticmethod
+    def _quiz(tmp_path, results):
+        """One unsent feedback row per result, for S0, S1, ... (ids 11+, conversations 511+)."""
+        quiz = _bare_quiz(tmp_path)
+        rows = [{'student_id': 11 + i, 'student_name': f'S{i}', 'question_id': 100, 'conversation_id': 511 + i,
+                 'result': result, 'feedback': f'Feedback {i}', 'sent_assessment': 0} for i, result in enumerate(results)]
+        pd.DataFrame(rows, columns=quiz.ASSESSMENTS_COLUMNS).to_csv(quiz._assessmentsPath(), index=False)
+        return quiz
+
+    @staticmethod
+    def _send(quiz, **kwargs):
+        """Run the task answering 'y' to every prompt; return the conversation ids fetched for sending."""
+        quiz.canvas.get_conversation.reset_mock()
+        with patch('builtins.input', return_value='y'):
+            quiz.sendFollowUpAssessments(**kwargs)
+        return [c.args[0] for c in quiz.canvas.get_conversation.call_args_list]
+
+    @pytest.mark.parametrize('blank', ['', '  '])
+    def test_blank_result_is_skipped_with_a_warning(self, blank, tmp_path, caplog):
+        """The student with a blank result is named and left unsent; the others get their feedback once."""
+        quiz = self._quiz(tmp_path, ['pass', blank, 'fail'])
+        assert self._send(quiz) == [511, 513]
+        saved = pd.read_csv(quiz._assessmentsPath())
+        assert saved['sent_assessment'].tolist() == [1, 0, 1]
+        assert saved['feedback'].tolist() == ['Feedback 0', 'Feedback 1', 'Feedback 2']
+        warnings = [r.message for r in caplog.records if r.levelname == 'WARNING']
+        assert len(warnings) == 1 and 'S1' in warnings[0] and "'result' is blank" in warnings[0]
+        assert self._send(quiz) == []   # a re-run repeats nothing
+
+    def test_blank_result_is_left_out_of_the_dry_run(self, tmp_path, caplog):
+        """The preview warns too, and its record (which unlocks --send-all) lists only what would be sent."""
+        quiz = self._quiz(tmp_path, ['pass', '', 'fail'])
+        assert self._send(quiz, dry_run=True) == []
+        manifest = pd.read_csv(next(tmp_path.glob('*_assessments_sent_dryrun_*.csv')))
+        assert manifest['student_id'].tolist() == [11, 13]
+        assert any("'result' is blank" in r.message for r in caplog.records)
+
+    def test_unexpected_error_keeps_the_record_of_earlier_sends(self, tmp_path):
+        """A crash at S1 -> S0 is already saved as sent, so a re-run sends only to S1 and S2."""
+        import canvigator_quiz as cq
+        quiz = self._quiz(tmp_path, ['pass', 'pass', 'pass'])
+        with patch.object(cq, '_composeFollowUpFeedbackMessage', side_effect=['Hi S0', ValueError('unexpected')]):
+            with pytest.raises(ValueError, match='unexpected'):
+                self._send(quiz)
+        assert pd.read_csv(quiz._assessmentsPath())['sent_assessment'].tolist() == [1, 0, 0]
+        assert self._send(quiz) == [512, 513]
+
+
 # ---------------------------------------------------------------------------
 # Follow-up generation: account errors, all-failed runs
 # ---------------------------------------------------------------------------
